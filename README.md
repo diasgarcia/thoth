@@ -1,10 +1,41 @@
-# thoth
+<div align="center">
+  <p>
+    <img src="assets/thoth.png" alt="thoth" height="54" align="absmiddle" />
+    &nbsp;
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/wordmark-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="assets/wordmark-light.svg" />
+      <img src="assets/wordmark-dark.svg" alt="thoth" height="54" align="absmiddle" />
+    </picture>
+  </p>
 
-Local-first Rust CLI to record calls (separate microphone + Windows WASAPI loopback tracks), transcribe on GPU with `whisper.cpp` + Silero VAD, and synthesize Obsidian-ready Markdown notes via **Ollama** (local) or any **OpenAI-compatible API** (DeepSeek, OpenAI, Groq, OpenRouter).
+  <p>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-8957e5?style=flat-square&labelColor=242428" alt="license MIT" /></a>
+    <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-2024-ce422b?style=flat-square&labelColor=242428" alt="rust 2024" /></a>
+    <a href="#prerequisites"><img src="https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square&labelColor=242428" alt="platform Windows" /></a>
+    <a href="#vault-layout"><img src="https://img.shields.io/badge/obsidian-local--first-3fb950?style=flat-square&labelColor=242428" alt="obsidian local-first" /></a>
+  </p>
+
+  <p>
+    Local-first call recorder, GPU transcriber, and Obsidian<br />
+    knowledge synthesizer running straight from your terminal.
+  </p>
+
+  <p>
+    <a href="#commands">Commands</a> ·
+    <a href="#prerequisites">Prerequisites</a> ·
+    <a href="#vault-layout">Vault Layout</a> ·
+    <a href="#development">Development</a>
+  </p>
+</div>
+
+<br />
+
+Record calls in the background with separate microphone and system audio tracks, transcribe on your NVIDIA GPU with `whisper.cpp` and Silero VAD, and generate structured Obsidian Markdown notes with reusable tags and validated `[[wikilinks]]` — powered by local **Ollama** models or any **OpenAI-compatible API** (DeepSeek, OpenAI, Groq, OpenRouter).
 
 ## Features
 
-- **Dual-track WASAPI capture (Windows):** records your microphone and system audio simultaneously in the background, resampled to 16 kHz mono via `rubato` FFT anti-aliasing and clock-aligned across silent loopback periods.
+- **Dual-track WASAPI capture (Windows):** records your microphone and system loopback simultaneously in the background, resampled to 16 kHz mono via `rubato` FFT anti-aliasing and clock-aligned across silent loopback periods.
 - **GPU transcription + VAD:** runs `whisper-cli` with Silero VAD for accurate speaker timeline alignment and real-time progress bars.
 - **Obsidian-native synthesis:** generates structured notes (`Overview`, `Key Points`, `Decisions`, `Action Items`, `Related`) with YAML frontmatter, reusable tags tracked with descriptions in `.thoth-index.toml`, and validated `[[wikilinks]]`.
 - **Flexible LLM backends:**
