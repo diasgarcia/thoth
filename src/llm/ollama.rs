@@ -1,4 +1,5 @@
 use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::thread;
@@ -19,6 +20,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub struct OllamaClient {
     base_url: String,
     model: String,
+    ollama_bin: PathBuf,
     spawned_child: Mutex<Option<Child>>,
 }
 
@@ -94,10 +96,11 @@ struct ModelItem {
 }
 
 impl OllamaClient {
-    pub fn new(base_url: &str, model: &str) -> Self {
+    pub fn new(base_url: &str, model: &str, ollama_bin: PathBuf) -> Self {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             model: model.to_string(),
+            ollama_bin,
             spawned_child: Mutex::new(None),
         }
     }
@@ -116,18 +119,22 @@ impl OllamaClient {
 
         let spinner = new_spinner("Starting local Ollama server...");
 
-        let mut cmd = Command::new("ollama");
+        let mut cmd = Command::new(&self.ollama_bin);
         cmd.arg("serve")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        apply_portable_models_env(&mut cmd, &self.ollama_bin);
 
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
-        let child = cmd
-            .spawn()
-            .context("failed to auto-start `ollama serve` (is Ollama installed and in PATH?)")?;
+        let child = cmd.spawn().with_context(|| {
+            format!(
+                "failed to auto-start `{}` serve (run `thoth config` to install Ollama)",
+                self.ollama_bin.display()
+            )
+        })?;
 
         if let Ok(mut guard) = self.spawned_child.lock() {
             *guard = Some(child);
@@ -164,15 +171,28 @@ impl OllamaClient {
         Ok(resp.models.into_iter().map(|m| m.name).collect())
     }
 
-    pub fn pull_model(model: &str) -> Result<()> {
-        let status = Command::new("ollama")
-            .args(["pull", model])
-            .status()
-            .context("failed to run `ollama pull` (is Ollama installed and in PATH?)")?;
+    pub fn pull_model(ollama_bin: &Path, model: &str) -> Result<()> {
+        let mut cmd = Command::new(ollama_bin);
+        cmd.args(["pull", model]);
+        apply_portable_models_env(&mut cmd, ollama_bin);
+        let status = cmd.status().with_context(|| {
+            format!(
+                "failed to run `{}` pull (run `thoth config` to install Ollama)",
+                ollama_bin.display()
+            )
+        })?;
         if !status.success() {
             bail!("`ollama pull {model}` exited with {status}");
         }
         Ok(())
+    }
+}
+
+fn apply_portable_models_env(cmd: &mut Command, ollama_bin: &Path) {
+    if std::env::var_os("OLLAMA_MODELS").is_none()
+        && let Some(parent) = ollama_bin.parent().filter(|p| !p.as_os_str().is_empty())
+    {
+        cmd.env("OLLAMA_MODELS", parent.join("models"));
     }
 }
 
@@ -306,8 +326,16 @@ mod tests {
 
     #[test]
     fn detects_local_and_remote_ollama_urls() {
-        let local = OllamaClient::new("http://127.0.0.1:11434", "qwen2.5:7b");
-        let remote = OllamaClient::new("http://100.75.160.17:11434", "qwen2.5:7b");
+        let local = OllamaClient::new(
+            "http://127.0.0.1:11434",
+            "qwen2.5:7b",
+            PathBuf::from("ollama"),
+        );
+        let remote = OllamaClient::new(
+            "http://100.75.160.17:11434",
+            "qwen2.5:7b",
+            PathBuf::from("ollama"),
+        );
 
         assert!(local.is_local_url());
         assert!(!remote.is_local_url());

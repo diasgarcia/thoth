@@ -1,17 +1,18 @@
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use dialoguer::{Confirm, Input, Password, Select};
-use indicatif::{ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
 
 use crate::llm::Summarizer;
 use crate::llm::ollama::OllamaClient;
 use crate::llm::openai_compat::OpenAiCompatClient;
+use crate::setup::{
+    download_file_with_progress, ensure_ffmpeg_binary, ensure_ollama_binary, ensure_whisper_binary,
+    find_on_path, maybe_add_exe_dir_to_user_path,
+};
 
 const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
 const DEFAULT_OLLAMA_MODEL: &str = "qwen2.5:7b";
@@ -43,6 +44,8 @@ pub struct Config {
     pub whisper_vad_model: Option<PathBuf>,
     pub whisper_language: String,
     pub ffmpeg_bin: PathBuf,
+    #[serde(default = "Config::default_ollama_bin")]
+    pub ollama_bin: PathBuf,
     #[serde(default)]
     pub llm_provider: LlmProvider,
     pub llm_base_url: String,
@@ -100,6 +103,11 @@ impl Config {
         )
     }
 
+    pub fn default_ollama_bin() -> PathBuf {
+        find_on_path("ollama.exe")
+            .unwrap_or_else(|| Self::default_tools_root().join("ollama").join("ollama.exe"))
+    }
+
     pub fn defaults() -> Self {
         let tools = Self::default_tools_root();
         Self {
@@ -109,6 +117,7 @@ impl Config {
             whisper_vad_model: Self::default_whisper_vad_model(),
             whisper_language: DEFAULT_LANGUAGE.to_string(),
             ffmpeg_bin: tools.join("bin").join("ffmpeg.exe"),
+            ollama_bin: Self::default_ollama_bin(),
             llm_provider: LlmProvider::Ollama,
             llm_base_url: DEFAULT_OLLAMA_URL.to_string(),
             llm_model: DEFAULT_OLLAMA_MODEL.to_string(),
@@ -158,6 +167,7 @@ impl Config {
             LlmProvider::Ollama => Ok(Box::new(OllamaClient::new(
                 &self.llm_base_url,
                 &self.llm_model,
+                self.ollama_bin.clone(),
             ))),
             LlmProvider::OpenaiCompatible => {
                 let key = OpenAiCompatClient::resolve_api_key(
@@ -213,10 +223,13 @@ struct LlmChoice {
     model: String,
     api_key_env: Option<String>,
     api_key: Option<String>,
+    ollama_bin: PathBuf,
 }
 
 pub fn run_setup_wizard(existing: Option<&Config>) -> Result<Config> {
     let base = existing.cloned().unwrap_or_else(Config::defaults);
+
+    maybe_add_exe_dir_to_user_path()?;
 
     let gpu = detect_nvidia_gpu();
     if let Some(ref g) = gpu {
@@ -228,6 +241,9 @@ pub fn run_setup_wizard(existing: Option<&Config>) -> Result<Config> {
     } else {
         println!("No NVIDIA GPU detected via nvidia-smi (CPU/fallback mode).");
     }
+
+    let whisper_bin = ensure_whisper_binary(&base.whisper_bin, gpu.is_some())?;
+    let ffmpeg_bin = ensure_ffmpeg_binary(&base.ffmpeg_bin)?;
 
     let vault_str: String = Input::new()
         .with_prompt("Obsidian vault path (Enter for Documents default, or another repo path)")
@@ -263,6 +279,7 @@ pub fn run_setup_wizard(existing: Option<&Config>) -> Result<Config> {
             DEFAULT_DEEPSEEK_MODEL,
             "DEEPSEEK_API_KEY",
             base.llm_api_key.as_deref(),
+            &base.ollama_bin,
         )?,
         _ => {
             let default_url = if base.llm_provider == LlmProvider::OpenaiCompatible {
@@ -281,6 +298,7 @@ pub fn run_setup_wizard(existing: Option<&Config>) -> Result<Config> {
                 default_model,
                 default_env,
                 base.llm_api_key.as_deref(),
+                &base.ollama_bin,
             )?
         }
     };
@@ -299,11 +317,12 @@ pub fn run_setup_wizard(existing: Option<&Config>) -> Result<Config> {
 
     Ok(Config {
         vault_dir,
-        whisper_bin: base.whisper_bin,
+        whisper_bin,
         whisper_model,
         whisper_vad_model,
         whisper_language: whisper_language.trim().to_string(),
-        ffmpeg_bin: base.ffmpeg_bin,
+        ffmpeg_bin,
+        ollama_bin: llm.ollama_bin,
         llm_provider: llm.provider,
         llm_base_url: llm.base_url,
         llm_model: llm.model,
@@ -415,76 +434,6 @@ fn configure_whisper_models(base: &Config) -> Result<(PathBuf, Option<PathBuf>)>
     Ok((whisper_model, Some(vad_path)))
 }
 
-fn download_file_with_progress(url: &str, dest: &Path, label: &str) -> Result<()> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(15))
-        .timeout_read(Duration::from_secs(120))
-        .build();
-    let resp = agent
-        .get(url)
-        .call()
-        .with_context(|| format!("failed to download {label} from {url}"))?;
-
-    let total_bytes = resp
-        .header("Content-Length")
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
-
-    let pb = if total_bytes > 0 {
-        let bar = ProgressBar::new(total_bytes);
-        let style = ProgressStyle::with_template(
-            "  {spinner:.cyan} [{elapsed_precise}] {msg} [{bar:24.cyan/dim}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})",
-        )
-        .unwrap_or_else(|_| ProgressStyle::default_bar())
-        .progress_chars("=> ");
-        bar.set_style(style);
-        bar
-    } else {
-        let bar = ProgressBar::new_spinner();
-        let style = ProgressStyle::with_template(
-            "  {spinner:.cyan} [{elapsed_precise}] {msg} {bytes} ({bytes_per_sec})",
-        )
-        .unwrap_or_else(|_| ProgressStyle::default_spinner());
-        bar.set_style(style);
-        bar
-    };
-    pb.set_message(format!("Downloading {label}"));
-
-    let tmp_path = dest.with_extension("part");
-    let mut file = File::create(&tmp_path)
-        .with_context(|| format!("failed to create {}", tmp_path.display()))?;
-    let mut reader = resp.into_reader();
-    let mut buf = [0u8; 64 * 1024];
-
-    let copy_res = (|| -> Result<()> {
-        loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            file.write_all(&buf[..n])?;
-            pb.inc(n as u64);
-        }
-        file.flush()?;
-        Ok(())
-    })();
-
-    pb.finish_and_clear();
-    if let Err(err) = copy_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err).with_context(|| format!("download interrupted for {label}"));
-    }
-
-    fs::rename(&tmp_path, dest)
-        .with_context(|| format!("failed to move downloaded model to {}", dest.display()))?;
-    println!("  ✓ Downloaded {label} -> {}", dest.display());
-    Ok(())
-}
-
 fn configure_ollama(base: &Config, gpu: Option<&GpuInfo>) -> Result<LlmChoice> {
     let default_url = if base.llm_provider == LlmProvider::Ollama {
         base.llm_base_url.clone()
@@ -496,8 +445,14 @@ fn configure_ollama(base: &Config, gpu: Option<&GpuInfo>) -> Result<LlmChoice> {
         .default(default_url)
         .interact_text()?;
 
+    let ollama_bin = if ollama_url.contains("127.0.0.1") || ollama_url.contains("localhost") {
+        ensure_ollama_binary(&base.ollama_bin)?
+    } else {
+        base.ollama_bin.clone()
+    };
+
     let recommended = recommended_ollama_model(gpu);
-    let client = OllamaClient::new(&ollama_url, "");
+    let client = OllamaClient::new(&ollama_url, "", ollama_bin.clone());
     let _ = client.ensure_running();
     let installed_result = client.list_models();
     let installed = installed_result.as_deref().unwrap_or(&[]);
@@ -583,7 +538,7 @@ fn configure_ollama(base: &Config, gpu: Option<&GpuInfo>) -> Result<LlmChoice> {
             .default(true)
             .interact()?;
         if should_pull {
-            OllamaClient::pull_model(&model)?;
+            OllamaClient::pull_model(&ollama_bin, &model)?;
         }
     }
 
@@ -593,6 +548,7 @@ fn configure_ollama(base: &Config, gpu: Option<&GpuInfo>) -> Result<LlmChoice> {
         model,
         api_key_env: None,
         api_key: None,
+        ollama_bin,
     })
 }
 
@@ -601,6 +557,7 @@ fn configure_openai_compat(
     default_model: &str,
     default_env: &str,
     existing_key: Option<&str>,
+    ollama_bin: &Path,
 ) -> Result<LlmChoice> {
     let base_url: String = Input::new()
         .with_prompt("API base URL (OpenAI-compatible)")
@@ -647,6 +604,7 @@ fn configure_openai_compat(
         model: model.trim().to_string(),
         api_key_env,
         api_key,
+        ollama_bin: ollama_bin.to_path_buf(),
     })
 }
 
