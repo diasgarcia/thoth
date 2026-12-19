@@ -111,6 +111,8 @@ fn run_no_subcommand(own_console: bool) -> Result<RunOutcome> {
         });
     };
 
+    update::maybe_upgrade_installed_binary(true)?;
+
     let outcome = dashboard::run_dashboard(cfg, true)?;
     Ok(RunOutcome {
         pause_on_exit: false,
