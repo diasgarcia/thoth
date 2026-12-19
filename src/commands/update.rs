@@ -215,18 +215,34 @@ pub fn probe_binary_version(exe: &Path) -> Option<String> {
     parse_version_output(&stdout)
 }
 
+fn resolve_installed_tools_root() -> PathBuf {
+    #[cfg(windows)]
+    {
+        read_windows_user_env("THOTH_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(Config::default_tools_root)
+    }
+    #[cfg(not(windows))]
+    {
+        Config::default_tools_root()
+    }
+}
+
+pub fn sync_installed_binary_if_needed(source_exe: &Path, tools_root: &Path) -> Result<PathBuf> {
+    let install_dir = installed_bin_dir(tools_root);
+    let installed_bin = installed_exe_path(tools_root);
+    if !paths_equal(source_exe, &installed_bin) && installed_bin.is_file() {
+        return install_binary_to_dir(source_exe, &install_dir);
+    }
+    Ok(source_exe.to_path_buf())
+}
+
 pub fn maybe_upgrade_installed_binary(own_console: bool) -> Result<()> {
     let Ok(current_exe) = std::env::current_exe() else {
         return Ok(());
     };
 
-    #[cfg(windows)]
-    let tools_root = read_windows_user_env("THOTH_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(Config::default_tools_root);
-    #[cfg(not(windows))]
-    let tools_root = Config::default_tools_root();
-
+    let tools_root = resolve_installed_tools_root();
     let install_dir = installed_bin_dir(&tools_root);
     let installed_bin = installed_exe_path(&tools_root);
 
@@ -242,32 +258,14 @@ pub fn maybe_upgrade_installed_binary(own_console: bool) -> Result<()> {
         return Ok(());
     }
 
-    let mut screen = PinnedScreen::new("Upgrade Detected", own_console);
-    let preview = vec![
-        PanelLine::gold(format!(
-            "Newer thoth detected: v{installed_ver} → v{current_ver}"
+    let mut screen = PinnedScreen::new("Auto-Upgrade", own_console);
+    screen.render_panel(&[
+        PanelLine::cyan(format!(
+            "▶ Upgrading installed thoth: v{installed_ver} → v{current_ver}..."
         )),
         PanelLine::empty(),
-        PanelLine::normal(format!(
-            "Installed : v{installed_ver} ({})",
-            installed_bin.display()
-        )),
-        PanelLine::green(format!("This file : v{current_ver}")),
-        PanelLine::empty(),
-        PanelLine::dim("Replaces the older installed thoth.exe in place."),
-        PanelLine::dim("Your config, models, and Obsidian notes stay intact."),
-    ];
-    let options = [
-        SelectOption::new(
-            format!("Replace installed v{installed_ver} with v{current_ver} (recommended)"),
-            preview.clone(),
-        ),
-        SelectOption::new("Skip — open Control Center without replacing", preview),
-    ];
-
-    if screen.select_with_preview_cancellable("Upgrade installed thoth", &options, 0)? != Some(0) {
-        return Ok(());
-    }
+        PanelLine::dim(format!("Target: {}", installed_bin.display())),
+    ]);
 
     let replaced = install_binary_to_dir(&current_exe, &install_dir)?;
 
@@ -281,12 +279,14 @@ pub fn maybe_upgrade_installed_binary(own_console: bool) -> Result<()> {
     });
 
     screen.render_panel(&[
-        PanelLine::green(format!("✓ Upgraded installed thoth to v{current_ver}!")),
+        PanelLine::green(format!(
+            "✓ Upgraded installed thoth: v{installed_ver} → v{current_ver}"
+        )),
         PanelLine::empty(),
         PanelLine::normal(format!("Updated : {}", replaced.display())),
-        PanelLine::dim("You can safely delete this downloaded copy."),
+        PanelLine::dim("Your config, models, and Obsidian notes were kept intact."),
     ]);
-    screen.wait_enter_to_continue("Press Enter to open Control Center...");
+    thread::sleep(Duration::from_millis(1200));
     Ok(())
 }
 
@@ -402,12 +402,17 @@ pub fn run_update_interactive(screen: &mut PinnedScreen) -> Result<UpdateOutcome
     steps[2].state = StepState::Active;
     screen.render_steps("Updating thoth...", &steps);
     let backup = swap_binary(&current_exe, &new_exe)?;
+    let tools_root = resolve_installed_tools_root();
+    let registered_bin = sync_installed_binary_if_needed(&current_exe, &tools_root)
+        .unwrap_or_else(|_| current_exe.clone());
 
     #[cfg(windows)]
     {
-        let tools_root = Config::default_tools_root();
-        let _ =
-            register_windows_uninstaller_with_version(&tools_root, &current_exe, &release.tag_name);
+        let _ = register_windows_uninstaller_with_version(
+            &tools_root,
+            &registered_bin,
+            &release.tag_name,
+        );
     }
 
     steps[2].state = StepState::Done;
@@ -446,12 +451,17 @@ fn download_and_install_release(release: &ThothRelease) -> Result<UpdateOutcome>
     extract_res?;
 
     let backup = swap_binary(&current_exe, &new_exe)?;
+    let tools_root = resolve_installed_tools_root();
+    let registered_bin = sync_installed_binary_if_needed(&current_exe, &tools_root)
+        .unwrap_or_else(|_| current_exe.clone());
 
     #[cfg(windows)]
     {
-        let tools_root = Config::default_tools_root();
-        let _ =
-            register_windows_uninstaller_with_version(&tools_root, &current_exe, &release.tag_name);
+        let _ = register_windows_uninstaller_with_version(
+            &tools_root,
+            &registered_bin,
+            &release.tag_name,
+        );
     }
 
     Ok(UpdateOutcome {
@@ -679,5 +689,24 @@ mod tests {
                 "https://github.com/diasgarcia/thoth/releases/download/v0.3.1/thoth-v0.3.1-windows-x86_64.zip"
             );
         }
+    }
+
+    #[test]
+    fn syncs_installed_binary_when_updating_from_external_copy() {
+        let dir = tempdir().expect("tempdir");
+        let downloads = dir.path().join("downloads");
+        let tools_root = dir.path().join("tools");
+        let installed = installed_exe_path(&tools_root);
+        fs::create_dir_all(&downloads).expect("mkdir downloads");
+        fs::create_dir_all(installed.parent().expect("bin dir")).expect("mkdir bin");
+        let external_exe = downloads.join(installed.file_name().expect("exe name"));
+        fs::write(&installed, b"old-v0.3.1").expect("write installed");
+        fs::write(&external_exe, b"new-v0.3.3").expect("write external");
+
+        let synced = sync_installed_binary_if_needed(&external_exe, &tools_root).expect("sync");
+        let installed_bytes = fs::read(&installed).expect("read installed");
+
+        assert_eq!(synced, installed);
+        assert_eq!(installed_bytes, b"new-v0.3.3");
     }
 }

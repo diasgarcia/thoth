@@ -87,6 +87,7 @@ pub fn start_recording(cfg: &Config, name: Option<String>) -> Result<ActiveRecor
     let mut cmd = Command::new(exe);
     cmd.args(["_record-daemon", "--session-dir"])
         .arg(&session_dir)
+        .current_dir(&session_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

@@ -137,8 +137,16 @@ impl OllamaClient {
 
         let spinner = new_spinner("Starting local Ollama server...");
 
+        let work_dir = self
+            .ollama_bin
+            .parent()
+            .filter(|p| p.is_dir())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+
         let mut cmd = Command::new(&self.ollama_bin);
         cmd.arg("serve")
+            .current_dir(work_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
