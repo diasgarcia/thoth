@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command as ProcessCommand;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -9,11 +10,20 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::setup::{ReleaseAsset, download_file_with_progress, extract_single_file_by_name};
+use crate::setup::{
+    ReleaseAsset, download_file_with_progress, extract_single_file_by_name, install_binary_to_dir,
+    installed_bin_dir, installed_exe_path, paths_equal,
+};
 use crate::ui::{PanelLine, PinnedScreen, SelectOption, StepItem, StepState};
 
 #[cfg(windows)]
-use crate::setup::register_windows_uninstaller_with_version;
+use crate::setup::{read_windows_user_env, register_windows_uninstaller_with_version};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const THOTH_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/diasgarcia/thoth/releases/latest";
@@ -171,6 +181,101 @@ pub fn spawn_background_update_check() -> Arc<Mutex<Option<String>>> {
     });
 
     slot
+}
+
+pub fn parse_version_output(stdout: &str) -> Option<String> {
+    let first_line = stdout.lines().next()?.trim();
+    let token = first_line.split_whitespace().last()?;
+    parse_semver(token)?;
+    Some(token.trim_start_matches(['v', 'V']).to_string())
+}
+
+pub fn probe_binary_version(exe: &Path) -> Option<String> {
+    let mut cmd = ProcessCommand::new(exe);
+    cmd.arg("--version");
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_version_output(&stdout)
+}
+
+pub fn maybe_upgrade_installed_binary(own_console: bool) -> Result<()> {
+    let Ok(current_exe) = std::env::current_exe() else {
+        return Ok(());
+    };
+
+    #[cfg(windows)]
+    let tools_root = read_windows_user_env("THOTH_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(Config::default_tools_root);
+    #[cfg(not(windows))]
+    let tools_root = Config::default_tools_root();
+
+    let install_dir = installed_bin_dir(&tools_root);
+    let installed_bin = installed_exe_path(&tools_root);
+
+    if paths_equal(&current_exe, &installed_bin) || !installed_bin.is_file() {
+        return Ok(());
+    }
+
+    let Some(installed_ver) = probe_binary_version(&installed_bin) else {
+        return Ok(());
+    };
+    let current_ver = env!("CARGO_PKG_VERSION");
+    if !is_newer_version(&installed_ver, current_ver) {
+        return Ok(());
+    }
+
+    let mut screen = PinnedScreen::new("Upgrade Detected", own_console);
+    let preview = vec![
+        PanelLine::gold(format!(
+            "Newer thoth detected: v{installed_ver} → v{current_ver}"
+        )),
+        PanelLine::empty(),
+        PanelLine::normal(format!(
+            "Installed : v{installed_ver} ({})",
+            installed_bin.display()
+        )),
+        PanelLine::green(format!("This file : v{current_ver}")),
+        PanelLine::empty(),
+        PanelLine::dim("Replaces the older installed thoth.exe in place."),
+        PanelLine::dim("Your config, models, and Obsidian notes stay intact."),
+    ];
+    let options = [
+        SelectOption::new(
+            format!("Replace installed v{installed_ver} with v{current_ver} (recommended)"),
+            preview.clone(),
+        ),
+        SelectOption::new("Skip — open Control Center without replacing", preview),
+    ];
+
+    if screen.select_with_preview_cancellable("Upgrade installed thoth", &options, 0)? != Some(0) {
+        return Ok(());
+    }
+
+    let replaced = install_binary_to_dir(&current_exe, &install_dir)?;
+
+    #[cfg(windows)]
+    {
+        let _ = register_windows_uninstaller_with_version(&tools_root, &replaced, current_ver);
+    }
+    let _ = save_cache(&UpdateCheckCache {
+        checked_at_unix: Utc::now().timestamp(),
+        latest_tag: format!("v{current_ver}"),
+    });
+
+    screen.render_panel(&[
+        PanelLine::green(format!("✓ Upgraded installed thoth to v{current_ver}!")),
+        PanelLine::empty(),
+        PanelLine::normal(format!("Updated : {}", replaced.display())),
+        PanelLine::dim("You can safely delete this downloaded copy."),
+    ]);
+    screen.wait_enter_to_continue("Press Enter to open Control Center...");
+    Ok(())
 }
 
 pub fn run_update_cli(check_only: bool) -> Result<UpdateOutcome> {
@@ -449,5 +554,20 @@ mod tests {
             let backup_path = backup.expect("backup path on windows");
             assert_eq!(fs::read(&backup_path).expect("read backup"), b"old-v0.2.1");
         }
+    }
+
+    #[test]
+    fn parses_version_from_cli_version_output() {
+        let windows_out = "thoth 0.3.0\r\n";
+        let prefixed_out = "thoth v0.3.1\n";
+        let invalid_out = "unexpected output";
+
+        let parsed_win = parse_version_output(windows_out);
+        let parsed_prefixed = parse_version_output(prefixed_out);
+        let parsed_invalid = parse_version_output(invalid_out);
+
+        assert_eq!(parsed_win.as_deref(), Some("0.3.0"));
+        assert_eq!(parsed_prefixed.as_deref(), Some("0.3.1"));
+        assert_eq!(parsed_invalid, None);
     }
 }
