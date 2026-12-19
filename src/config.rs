@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use dialoguer::{Confirm, Input, Password, Select};
 use serde::{Deserialize, Serialize};
 
@@ -10,9 +10,10 @@ use crate::llm::Summarizer;
 use crate::llm::ollama::OllamaClient;
 use crate::llm::openai_compat::OpenAiCompatClient;
 use crate::setup::{
-    download_file_with_progress, ensure_ffmpeg_binary, ensure_ollama_binary, ensure_whisper_binary,
-    find_on_path, maybe_add_exe_dir_to_user_path,
+    download_file_with_progress, ensure_ffmpeg_binary, ensure_installed_in_user_path,
+    ensure_ollama_binary, ensure_whisper_binary, find_on_path,
 };
+use crate::ui::{PanelLine, PinnedScreen, SelectOption, StepItem, StepState};
 
 const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
 const DEFAULT_OLLAMA_MODEL: &str = "qwen2.5:7b";
@@ -155,10 +156,15 @@ impl Config {
         if let Some(cfg) = Self::load(&path)? {
             return Ok(cfg);
         }
-        println!("Welcome to thoth! Let's run a quick first-time setup.\n");
-        let cfg = run_setup_wizard(None)?;
+        let mut screen = PinnedScreen::new("Interactive Setup & Installer", false);
+        let Some(cfg) = run_setup_wizard(None, Some(&mut screen))? else {
+            bail!("first-time setup was cancelled");
+        };
         cfg.save(&path)?;
-        println!("\nConfiguration saved to {}", path.display());
+        screen.render_panel(&[
+            PanelLine::green("✓ Configuration saved"),
+            PanelLine::dim(path.display().to_string()),
+        ]);
         Ok(cfg)
     }
 
@@ -217,6 +223,14 @@ pub fn recommended_ollama_model(gpu: Option<&GpuInfo>) -> &'static str {
     }
 }
 
+pub fn recommended_whisper_model(gpu: Option<&GpuInfo>) -> &'static str {
+    match gpu {
+        Some(g) if g.vram_mib >= 5_500 => "ggml-large-v3.bin",
+        Some(g) if g.vram_mib >= 3_000 => "ggml-large-v3-q5_0.bin",
+        _ => "ggml-large-v3-turbo-q5_0.bin",
+    }
+}
+
 struct LlmChoice {
     provider: LlmProvider,
     base_url: String,
@@ -226,40 +240,261 @@ struct LlmChoice {
     ollama_bin: PathBuf,
 }
 
-pub fn run_setup_wizard(existing: Option<&Config>) -> Result<Config> {
+pub fn run_setup_wizard(
+    existing: Option<&Config>,
+    mut screen: Option<&mut PinnedScreen>,
+) -> Result<Option<Config>> {
     let base = existing.cloned().unwrap_or_else(Config::defaults);
-
-    maybe_add_exe_dir_to_user_path()?;
-
     let gpu = detect_nvidia_gpu();
-    if let Some(ref g) = gpu {
-        println!(
-            "Detected GPU: {} ({:.1} GB VRAM)",
-            g.name,
-            g.vram_mib as f64 / 1024.0
-        );
-    } else {
-        println!("No NVIDIA GPU detected via nvidia-smi (CPU/fallback mode).");
+
+    if existing.is_none() {
+        let tools_root = Config::default_tools_root();
+        let flavor = if gpu.is_some() { "CUDA GPU" } else { "CPU" };
+        let rec_whisper = recommended_whisper_model(gpu.as_ref());
+        let rec_ollama = recommended_ollama_model(gpu.as_ref());
+
+        let express_preview = vec![
+            PanelLine::gold("Express install (recommended)"),
+            PanelLine::empty(),
+            PanelLine::normal(gpu_summary_line(gpu.as_ref())),
+            PanelLine::empty(),
+            PanelLine::normal(format!(
+                "  • Binary  : {}",
+                tools_root.join("bin").display()
+            )),
+            PanelLine::normal("  • PATH    : Windows User PATH + Apps"),
+            PanelLine::normal(format!("  • Vault   : {}", base.vault_dir.display())),
+            PanelLine::normal(format!("  • Whisper : {flavor} + {rec_whisper}")),
+            PanelLine::normal("  • VAD     : Silero v6.2.0 + FFmpeg"),
+            PanelLine::normal(format!("  • LLM     : Portable Ollama + {rec_ollama}")),
+            PanelLine::empty(),
+            PanelLine::dim("Fully automatic (~7–10 GB download, 100% offline)."),
+        ];
+
+        let custom_preview = vec![
+            PanelLine::cyan("Custom install (step by step)"),
+            PanelLine::empty(),
+            PanelLine::normal(gpu_summary_line(gpu.as_ref())),
+            PanelLine::empty(),
+            PanelLine::normal("  • Choose custom Obsidian vault / Git repo path"),
+            PanelLine::normal("  • Pick LLM backend: local Ollama, DeepSeek API,"),
+            PanelLine::normal("    OpenAI, Groq, OpenRouter, or custom endpoint"),
+            PanelLine::normal("  • Choose Whisper model (large-v3 / q5 / turbo)"),
+            PanelLine::normal("  • Configure spoken & Markdown summary languages"),
+            PanelLine::empty(),
+            PanelLine::dim("Recommended if you use cloud APIs or custom paths."),
+        ];
+
+        let options = [
+            SelectOption::new("Express install (recommended — automatic)", express_preview),
+            SelectOption::new("Custom install (choose every option)", custom_preview),
+        ];
+
+        let mode = if let Some(s) = screen.as_deref_mut() {
+            s.select_with_preview("Choose installation mode", &options, 0)?
+        } else {
+            let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+            Select::new()
+                .with_prompt("Installation mode")
+                .items(&labels)
+                .default(0)
+                .interact()?
+        };
+
+        if mode == 0 {
+            return run_express_setup(&base, gpu.as_ref(), screen);
+        }
     }
 
-    let whisper_bin = ensure_whisper_binary(&base.whisper_bin, gpu.is_some())?;
-    let ffmpeg_bin = ensure_ffmpeg_binary(&base.ffmpeg_bin)?;
+    run_custom_setup(&base, gpu.as_ref(), screen).map(Some)
+}
 
+fn gpu_summary_line(gpu: Option<&GpuInfo>) -> String {
+    if let Some(g) = gpu {
+        format!("GPU: {} ({:.1} GB)", g.name, g.vram_mib as f64 / 1024.0)
+    } else {
+        "GPU: None detected (CPU fallback)".to_string()
+    }
+}
+
+fn run_express_setup(
+    base: &Config,
+    gpu: Option<&GpuInfo>,
+    mut screen: Option<&mut PinnedScreen>,
+) -> Result<Option<Config>> {
+    let tools_root = Config::default_tools_root();
+    let models_dir = tools_root.join("models");
+    let whisper_filename = recommended_whisper_model(gpu);
+    let whisper_model = models_dir.join(whisper_filename);
+    let vad_path = models_dir.join(DEFAULT_WHISPER_VAD_MODEL);
+    let ollama_model = recommended_ollama_model(gpu).to_string();
+    let flavor = if gpu.is_some() { "CUDA GPU" } else { "CPU" };
+
+    let plan_panel = vec![
+        PanelLine::bold("Express installation plan"),
+        PanelLine::empty(),
+        PanelLine::normal(format!("Install : {}", tools_root.display())),
+        PanelLine::normal(format!("Vault   : {}", base.vault_dir.display())),
+        PanelLine::normal(format!("Whisper : {flavor} + {whisper_filename}")),
+        PanelLine::normal("VAD     : Silero v6.2.0"),
+        PanelLine::normal(format!("LLM     : Ollama + {ollama_model}")),
+        PanelLine::empty(),
+        PanelLine::dim("Downloads ~7–10 GB total on first run."),
+    ];
+    if let Some(s) = screen.as_deref_mut() {
+        s.render_panel(&plan_panel);
+    }
+
+    let confirm = Confirm::new()
+        .with_prompt("Start Express installation now?")
+        .default(true)
+        .interact()?;
+    if !confirm {
+        return Ok(None);
+    }
+
+    let mut steps = vec![
+        StepItem::pending("Install thoth.exe & Windows User PATH"),
+        StepItem::pending(format!("Install whisper.cpp ({flavor})")),
+        StepItem::pending("Install FFmpeg (audio archiving)"),
+        StepItem::pending(format!("Download {whisper_filename} & VAD")),
+        StepItem::pending("Install portable Ollama"),
+        StepItem::pending(format!("Pull Ollama model ({ollama_model})")),
+    ];
+
+    let mut render = |steps: &[StepItem]| {
+        if let Some(s) = screen.as_deref_mut() {
+            s.render_steps("Installing thoth (Express)...", steps);
+        }
+    };
+
+    steps[0].state = StepState::Active;
+    render(&steps);
+    ensure_installed_in_user_path(&tools_root, true)?;
+    steps[0].state = StepState::Done;
+
+    steps[1].state = StepState::Active;
+    render(&steps);
+    let whisper_bin = ensure_whisper_binary(&base.whisper_bin, gpu.is_some(), true)?;
+    steps[1].state = StepState::Done;
+
+    steps[2].state = StepState::Active;
+    render(&steps);
+    let ffmpeg_bin = ensure_ffmpeg_binary(&base.ffmpeg_bin, true)?;
+    steps[2].state = StepState::Done;
+
+    steps[3].state = StepState::Active;
+    render(&steps);
+    if !whisper_model.exists()
+        && let Some(url) = whisper_model_download_url(whisper_filename)
+    {
+        download_file_with_progress(&url, &whisper_model, whisper_filename)?;
+    }
+    if !vad_path.exists() {
+        download_file_with_progress(SILERO_VAD_HF_URL, &vad_path, DEFAULT_WHISPER_VAD_MODEL)?;
+    }
+    steps[3].state = StepState::Done;
+
+    steps[4].state = StepState::Active;
+    render(&steps);
+    let ollama_bin = ensure_ollama_binary(&base.ollama_bin, true)?;
+    steps[4].state = StepState::Done;
+
+    steps[5].state = StepState::Active;
+    render(&steps);
+    let client = OllamaClient::new(DEFAULT_OLLAMA_URL, &ollama_model, ollama_bin.clone());
+    client.ensure_running()?;
+    let installed = client.list_models().unwrap_or_default();
+    if !installed.iter().any(|m| m == &ollama_model) {
+        client.pull_model(&ollama_model)?;
+    }
+    steps[5].state = StepState::Done;
+    render(&steps);
+
+    Ok(Some(Config {
+        vault_dir: base.vault_dir.clone(),
+        whisper_bin,
+        whisper_model,
+        whisper_vad_model: Some(vad_path),
+        whisper_language: base.whisper_language.clone(),
+        ffmpeg_bin,
+        ollama_bin,
+        llm_provider: LlmProvider::Ollama,
+        llm_base_url: DEFAULT_OLLAMA_URL.to_string(),
+        llm_model: ollama_model,
+        llm_api_key_env: None,
+        llm_api_key: None,
+        summary_language: base.summary_language.clone(),
+        speaker_name: base.speaker_name.clone(),
+    }))
+}
+
+fn run_custom_setup(
+    base: &Config,
+    gpu: Option<&GpuInfo>,
+    mut screen: Option<&mut PinnedScreen>,
+) -> Result<Config> {
+    let mut steps = vec![
+        StepItem::pending("Installation & Binaries"),
+        StepItem::pending("Vault & Profile"),
+        StepItem::pending("LLM Provider"),
+        StepItem::pending("Transcription & Language"),
+    ];
+
+    let render_custom = |screen: &mut Option<&mut PinnedScreen>, steps: &[StepItem], note: &str| {
+        if let Some(s) = screen.as_deref_mut() {
+            let mut lines = vec![
+                PanelLine::bold("Custom Setup"),
+                PanelLine::dim(gpu_summary_line(gpu)),
+                PanelLine::empty(),
+            ];
+            for step in steps {
+                let line = match step.state {
+                    StepState::Done => PanelLine::green(format!("✓ {}", step.label)),
+                    StepState::Active => PanelLine::cyan(format!("▶ {}", step.label)),
+                    StepState::Skipped => PanelLine::dim(format!("– {}", step.label)),
+                    StepState::Pending => PanelLine::dim(format!("· {}", step.label)),
+                };
+                lines.push(line);
+            }
+            lines.push(PanelLine::empty());
+            lines.push(PanelLine::dim(note));
+            s.render_panel(&lines);
+        }
+    };
+
+    steps[0].state = StepState::Active;
+    render_custom(&mut screen, &steps, "Checking PATH, Whisper & FFmpeg...");
+    ensure_installed_in_user_path(&Config::default_tools_root(), false)?;
+
+    render_custom(&mut screen, &steps, "Checking whisper-cli.exe...");
+    let whisper_bin = ensure_whisper_binary(&base.whisper_bin, gpu.is_some(), false)?;
+
+    render_custom(&mut screen, &steps, "Checking ffmpeg.exe...");
+    let ffmpeg_bin = ensure_ffmpeg_binary(&base.ffmpeg_bin, false)?;
+    steps[0].state = StepState::Done;
+
+    steps[1].state = StepState::Active;
+    render_custom(&mut screen, &steps, "Choose your Obsidian vault & name.");
     let vault_str: String = Input::new()
-        .with_prompt("Obsidian vault path (Enter for Documents default, or another repo path)")
+        .with_prompt("Obsidian vault path")
         .default(base.vault_dir.to_string_lossy().to_string())
         .interact_text()?;
     let vault_dir = PathBuf::from(vault_str.trim());
 
+    render_custom(&mut screen, &steps, "Your display name in transcripts.");
     let speaker_name: String = Input::new()
-        .with_prompt("Your display name in transcripts (microphone track)")
+        .with_prompt("Your display name (microphone track)")
         .default(base.speaker_name.clone())
         .interact_text()?;
+    steps[1].state = StepState::Done;
 
+    steps[2].state = StepState::Active;
+    render_custom(&mut screen, &steps, "Choose local Ollama or cloud API.");
     let provider_items = [
-        "Ollama (local, offline on your GPU — recommended default)",
+        "Ollama (local, offline on your GPU)",
         "DeepSeek API (OpenAI-compatible, cloud)",
-        "OpenAI / Groq / OpenRouter / Custom OpenAI-compatible API",
+        "OpenAI / Groq / OpenRouter / Custom API",
     ];
     let provider_default = match base.llm_provider {
         LlmProvider::Ollama => 0,
@@ -267,13 +502,14 @@ pub fn run_setup_wizard(existing: Option<&Config>) -> Result<Config> {
         LlmProvider::OpenaiCompatible => 2,
     };
     let provider_choice = Select::new()
-        .with_prompt("Choose LLM provider for summaries")
+        .with_prompt("LLM provider for summaries")
         .items(&provider_items)
         .default(provider_default)
         .interact()?;
 
+    render_custom(&mut screen, &steps, "Configuring LLM provider...");
     let llm = match provider_choice {
-        0 => configure_ollama(&base, gpu.as_ref())?,
+        0 => configure_ollama(base, gpu)?,
         1 => configure_openai_compat(
             DEFAULT_DEEPSEEK_URL,
             DEFAULT_DEEPSEEK_MODEL,
@@ -302,18 +538,23 @@ pub fn run_setup_wizard(existing: Option<&Config>) -> Result<Config> {
             )?
         }
     };
+    steps[2].state = StepState::Done;
 
-    let (whisper_model, whisper_vad_model) = configure_whisper_models(&base)?;
+    steps[3].state = StepState::Active;
+    render_custom(&mut screen, &steps, "Choose Whisper model & languages.");
+    let (whisper_model, whisper_vad_model) = configure_whisper_models(base)?;
 
+    render_custom(&mut screen, &steps, "Spoken & summary languages.");
     let whisper_language: String = Input::new()
-        .with_prompt("Spoken language code for Whisper (e.g. pt, en, auto)")
-        .default(base.whisper_language)
+        .with_prompt("Spoken language code (e.g. pt, en, auto)")
+        .default(base.whisper_language.clone())
         .interact_text()?;
 
     let summary_language: String = Input::new()
-        .with_prompt("Language for generated Markdown summaries (e.g. pt-BR, en)")
-        .default(base.summary_language)
+        .with_prompt("Summary Markdown language (e.g. pt-BR, en)")
+        .default(base.summary_language.clone())
         .interact_text()?;
+    steps[3].state = StepState::Done;
 
     Ok(Config {
         vault_dir,
@@ -446,7 +687,7 @@ fn configure_ollama(base: &Config, gpu: Option<&GpuInfo>) -> Result<LlmChoice> {
         .interact_text()?;
 
     let ollama_bin = if ollama_url.contains("127.0.0.1") || ollama_url.contains("localhost") {
-        ensure_ollama_binary(&base.ollama_bin)?
+        ensure_ollama_binary(&base.ollama_bin, false)?
     } else {
         base.ollama_bin.clone()
     };
@@ -538,7 +779,7 @@ fn configure_ollama(base: &Config, gpu: Option<&GpuInfo>) -> Result<LlmChoice> {
             .default(true)
             .interact()?;
         if should_pull {
-            OllamaClient::pull_model(&ollama_bin, &model)?;
+            client.pull_model(&model)?;
         }
     }
 
@@ -638,6 +879,26 @@ mod tests {
         let model = recommended_ollama_model(Some(&gpu));
 
         assert_eq!(model, "qwen2.5:7b");
+    }
+
+    #[test]
+    fn recommends_whisper_model_based_on_vram() {
+        let gpu_6gb = GpuInfo {
+            name: "RTX 3050".to_string(),
+            vram_mib: 6144,
+        };
+        let gpu_4gb = GpuInfo {
+            name: "GTX 1650".to_string(),
+            vram_mib: 4096,
+        };
+
+        let pick_6gb = recommended_whisper_model(Some(&gpu_6gb));
+        let pick_4gb = recommended_whisper_model(Some(&gpu_4gb));
+        let pick_cpu = recommended_whisper_model(None);
+
+        assert_eq!(pick_6gb, "ggml-large-v3.bin");
+        assert_eq!(pick_4gb, "ggml-large-v3-q5_0.bin");
+        assert_eq!(pick_cpu, "ggml-large-v3-turbo-q5_0.bin");
     }
 
     #[test]
