@@ -9,9 +9,11 @@ use serde::{Deserialize, Serialize};
 use crate::llm::Summarizer;
 use crate::llm::ollama::OllamaClient;
 use crate::llm::openai_compat::OpenAiCompatClient;
+#[cfg(windows)]
+use crate::setup::write_windows_user_env;
 use crate::setup::{
     download_file_with_progress, ensure_ffmpeg_binary, ensure_installed_in_user_path,
-    ensure_ollama_binary, ensure_whisper_binary, find_on_path,
+    ensure_ollama_binary, ensure_whisper_binary, find_on_path, paths_equal,
 };
 use crate::ui::{PanelLine, PinnedScreen, SelectOption, StepItem, StepState};
 
@@ -27,6 +29,7 @@ const SILERO_VAD_HF_URL: &str =
 const DEFAULT_LANGUAGE: &str = "pt";
 const DEFAULT_SUMMARY_LANGUAGE: &str = "pt-BR";
 const FALLBACK_SPEAKER_NAME: &str = "Me";
+pub const CURRENT_CONFIG_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -38,6 +41,8 @@ pub enum LlmProvider {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Config {
+    #[serde(default = "Config::current_config_version")]
+    pub config_version: u32,
     pub vault_dir: PathBuf,
     pub whisper_bin: PathBuf,
     pub whisper_model: PathBuf,
@@ -66,6 +71,10 @@ pub struct GpuInfo {
 }
 
 impl Config {
+    pub fn current_config_version() -> u32 {
+        CURRENT_CONFIG_VERSION
+    }
+
     pub fn default_config_path() -> Result<PathBuf> {
         let base = dirs::config_dir().context("could not resolve user config directory")?;
         Ok(base.join("thoth").join("config.toml"))
@@ -77,14 +86,17 @@ impl Config {
             .join("thoth-vault")
     }
 
+    pub fn default_local_tools_root() -> PathBuf {
+        dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("thoth")
+    }
+
     pub fn default_tools_root() -> PathBuf {
         std::env::var_os("THOTH_HOME")
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                dirs::data_local_dir()
-                    .unwrap_or_else(|| PathBuf::from("."))
-                    .join("thoth")
-            })
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(Self::default_local_tools_root)
     }
 
     pub fn default_speaker_name() -> String {
@@ -110,15 +122,20 @@ impl Config {
     }
 
     pub fn defaults() -> Self {
-        let tools = Self::default_tools_root();
+        Self::defaults_for_tools_root(&Self::default_tools_root())
+    }
+
+    pub fn defaults_for_tools_root(tools: &Path) -> Self {
         Self {
+            config_version: CURRENT_CONFIG_VERSION,
             vault_dir: Self::default_vault_dir(),
             whisper_bin: tools.join("whisper").join("whisper-cli.exe"),
             whisper_model: tools.join("models").join(DEFAULT_WHISPER_MODEL),
-            whisper_vad_model: Self::default_whisper_vad_model(),
+            whisper_vad_model: Some(tools.join("models").join(DEFAULT_WHISPER_VAD_MODEL)),
             whisper_language: DEFAULT_LANGUAGE.to_string(),
             ffmpeg_bin: tools.join("bin").join("ffmpeg.exe"),
-            ollama_bin: Self::default_ollama_bin(),
+            ollama_bin: find_on_path("ollama.exe")
+                .unwrap_or_else(|| tools.join("ollama").join("ollama.exe")),
             llm_provider: LlmProvider::Ollama,
             llm_base_url: DEFAULT_OLLAMA_URL.to_string(),
             llm_model: DEFAULT_OLLAMA_MODEL.to_string(),
@@ -412,6 +429,7 @@ fn run_express_setup(
     render(&steps);
 
     Ok(Some(Config {
+        config_version: CURRENT_CONFIG_VERSION,
         vault_dir: base.vault_dir.clone(),
         whisper_bin,
         whisper_model,
@@ -464,14 +482,47 @@ fn run_custom_setup(
     };
 
     steps[0].state = StepState::Active;
-    render_custom(&mut screen, &steps, "Checking PATH, Whisper & FFmpeg...");
-    ensure_installed_in_user_path(&Config::default_tools_root(), false)?;
+    render_custom(
+        &mut screen,
+        &steps,
+        "Choose install folder for tools & models.",
+    );
+    let default_tools = Config::default_tools_root();
+    let tools_str: String = Input::new()
+        .with_prompt("Install folder for tools & models (e.g. D:\\tools\\thoth)")
+        .default(default_tools.to_string_lossy().to_string())
+        .interact_text()?;
+    let trimmed_tools = tools_str.trim();
+    let chosen_tools_root = if trimmed_tools.is_empty() {
+        default_tools.clone()
+    } else {
+        PathBuf::from(trimmed_tools)
+    };
+    let tools_changed = !paths_equal(&chosen_tools_root, &default_tools);
+
+    #[cfg(windows)]
+    if !paths_equal(&chosen_tools_root, &Config::default_local_tools_root()) {
+        let _ = write_windows_user_env("THOTH_HOME", &chosen_tools_root.to_string_lossy());
+    }
+
+    let mut effective_base = base.clone();
+    if tools_changed {
+        let rebased = Config::defaults_for_tools_root(&chosen_tools_root);
+        effective_base.whisper_bin = rebased.whisper_bin;
+        effective_base.ffmpeg_bin = rebased.ffmpeg_bin;
+        effective_base.whisper_model = rebased.whisper_model;
+        effective_base.whisper_vad_model = rebased.whisper_vad_model;
+        effective_base.ollama_bin = rebased.ollama_bin;
+    }
+
+    render_custom(&mut screen, &steps, "Checking PATH & Windows Apps...");
+    ensure_installed_in_user_path(&chosen_tools_root, false)?;
 
     render_custom(&mut screen, &steps, "Checking whisper-cli.exe...");
-    let whisper_bin = ensure_whisper_binary(&base.whisper_bin, gpu.is_some(), false)?;
+    let whisper_bin = ensure_whisper_binary(&effective_base.whisper_bin, gpu.is_some(), false)?;
 
     render_custom(&mut screen, &steps, "Checking ffmpeg.exe...");
-    let ffmpeg_bin = ensure_ffmpeg_binary(&base.ffmpeg_bin, false)?;
+    let ffmpeg_bin = ensure_ffmpeg_binary(&effective_base.ffmpeg_bin, false)?;
     steps[0].state = StepState::Done;
 
     steps[1].state = StepState::Active;
@@ -509,32 +560,35 @@ fn run_custom_setup(
 
     render_custom(&mut screen, &steps, "Configuring LLM provider...");
     let llm = match provider_choice {
-        0 => configure_ollama(base, gpu)?,
+        0 => configure_ollama(&effective_base, gpu)?,
         1 => configure_openai_compat(
             DEFAULT_DEEPSEEK_URL,
             DEFAULT_DEEPSEEK_MODEL,
             "DEEPSEEK_API_KEY",
-            base.llm_api_key.as_deref(),
-            &base.ollama_bin,
+            effective_base.llm_api_key.as_deref(),
+            &effective_base.ollama_bin,
         )?,
         _ => {
-            let default_url = if base.llm_provider == LlmProvider::OpenaiCompatible {
-                base.llm_base_url.as_str()
+            let default_url = if effective_base.llm_provider == LlmProvider::OpenaiCompatible {
+                effective_base.llm_base_url.as_str()
             } else {
                 "https://api.openai.com/v1"
             };
-            let default_model = if base.llm_provider == LlmProvider::OpenaiCompatible {
-                base.llm_model.as_str()
+            let default_model = if effective_base.llm_provider == LlmProvider::OpenaiCompatible {
+                effective_base.llm_model.as_str()
             } else {
                 "gpt-4o-mini"
             };
-            let default_env = base.llm_api_key_env.as_deref().unwrap_or("OPENAI_API_KEY");
+            let default_env = effective_base
+                .llm_api_key_env
+                .as_deref()
+                .unwrap_or("OPENAI_API_KEY");
             configure_openai_compat(
                 default_url,
                 default_model,
                 default_env,
-                base.llm_api_key.as_deref(),
-                &base.ollama_bin,
+                effective_base.llm_api_key.as_deref(),
+                &effective_base.ollama_bin,
             )?
         }
     };
@@ -542,7 +596,7 @@ fn run_custom_setup(
 
     steps[3].state = StepState::Active;
     render_custom(&mut screen, &steps, "Choose Whisper model & languages.");
-    let (whisper_model, whisper_vad_model) = configure_whisper_models(base)?;
+    let (whisper_model, whisper_vad_model) = configure_whisper_models(&effective_base)?;
 
     render_custom(&mut screen, &steps, "Spoken & summary languages.");
     let whisper_language: String = Input::new()
@@ -557,6 +611,7 @@ fn run_custom_setup(
     steps[3].state = StepState::Done;
 
     Ok(Config {
+        config_version: CURRENT_CONFIG_VERSION,
         vault_dir,
         whisper_bin,
         whisper_model,
@@ -924,5 +979,26 @@ mod tests {
 
         assert!(full.is_some_and(|u| u.ends_with("/ggml-large-v3.bin")));
         assert!(unknown.is_none());
+    }
+
+    #[test]
+    fn builds_tool_paths_under_custom_tools_root() {
+        let custom_root = PathBuf::from(r"D:\tools\thoth");
+
+        let cfg = Config::defaults_for_tools_root(&custom_root);
+
+        assert_eq!(
+            cfg.whisper_bin,
+            custom_root.join("whisper").join("whisper-cli.exe")
+        );
+        assert_eq!(cfg.ffmpeg_bin, custom_root.join("bin").join("ffmpeg.exe"));
+        assert_eq!(
+            cfg.whisper_model,
+            custom_root.join("models").join(DEFAULT_WHISPER_MODEL)
+        );
+        assert_eq!(
+            cfg.whisper_vad_model,
+            Some(custom_root.join("models").join(DEFAULT_WHISPER_VAD_MODEL))
+        );
     }
 }
