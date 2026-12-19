@@ -10,11 +10,22 @@ use indicatif::{ProgressBar, ProgressStyle};
 use serde::Deserialize;
 use zip::ZipArchive;
 
+use crate::ui::truncate_chars;
+
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(windows)]
+const UNINSTALL_REG_PATH: &str = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Thoth";
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetConsoleProcessList(lpdw_process_list: *mut u32, dw_process_count: u32) -> u32;
+}
 
 const WHISPER_RELEASES_API: &str =
     "https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=10";
@@ -36,14 +47,21 @@ struct GithubRelease {
 }
 
 pub fn find_on_path(binary_name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
+    find_all_on_path(binary_name).into_iter().next()
+}
+
+pub fn find_all_on_path(binary_name: &str) -> Vec<PathBuf> {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(binary_name);
-        if candidate.is_file() {
-            return Some(candidate);
+        if candidate.is_file() && !found.iter().any(|p: &PathBuf| paths_equal(p, &candidate)) {
+            found.push(candidate);
         }
     }
-    None
+    found
 }
 
 pub fn select_whisper_asset(
@@ -84,26 +102,152 @@ pub fn select_ollama_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
         .find(|a| a.name.eq_ignore_ascii_case("ollama-windows-amd64.zip"))
 }
 
-pub fn path_contains_dir(path_env: &str, dir: &Path) -> bool {
-    let normalize = |p: &Path| -> String {
-        let s = p.to_string_lossy().trim().replace('/', "\\");
-        let trimmed = s.trim_end_matches('\\');
-        if cfg!(windows) {
-            trimmed.to_lowercase()
-        } else {
-            trimmed.to_string()
-        }
-    };
+pub fn is_own_console_window() -> bool {
+    #[cfg(windows)]
+    {
+        let mut pids = [0u32; 2];
+        // SAFETY: `pids` is a valid stack buffer of length 2 for `GetConsoleProcessList`.
+        let count = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) };
+        count == 1
+    }
 
-    let target = normalize(dir);
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+pub fn wait_for_enter_to_close() {
+    print!("  Press Enter to close...");
+    let _ = io::stdout().flush();
+    let mut buf = String::new();
+    let _ = io::stdin().read_line(&mut buf);
+}
+
+pub fn normalize_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().trim().replace('/', "\\");
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let trimmed = stripped.trim_end_matches('\\');
+    if cfg!(windows) {
+        trimmed.to_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn paths_equal(a: &Path, b: &Path) -> bool {
+    normalize_path_key(a) == normalize_path_key(b)
+}
+
+pub fn is_path_inside(path: &Path, root: &Path) -> bool {
+    let p = normalize_path_key(path);
+    let r = normalize_path_key(root);
+    if p.is_empty() || r.is_empty() {
+        return false;
+    }
+    p == r || p.starts_with(&format!("{r}\\"))
+}
+
+pub fn path_contains_dir(path_env: &str, dir: &Path) -> bool {
+    let target = normalize_path_key(dir);
     if target.is_empty() {
         return true;
     }
 
-    std::env::split_paths(path_env).any(|entry| normalize(&entry) == target)
+    std::env::split_paths(path_env).any(|entry| normalize_path_key(&entry) == target)
 }
 
-pub fn ensure_whisper_binary(target_bin: &Path, has_nvidia_gpu: bool) -> Result<PathBuf> {
+pub fn find_matching_path_entries(path_env: &str, roots: &[PathBuf]) -> Vec<String> {
+    let valid_roots: Vec<&Path> = roots
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|r| !normalize_path_key(r).is_empty())
+        .collect();
+    if valid_roots.is_empty() {
+        return Vec::new();
+    }
+
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    path_env
+        .split(sep)
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .filter(|entry| {
+            let entry_path = Path::new(entry);
+            valid_roots
+                .iter()
+                .any(|root| is_path_inside(entry_path, root))
+        })
+        .map(ToString::to_string)
+        .collect()
+}
+
+pub fn remove_dirs_from_path(path_env: &str, roots_to_remove: &[PathBuf]) -> (String, Vec<String>) {
+    let valid_roots: Vec<&Path> = roots_to_remove
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|r| !normalize_path_key(r).is_empty())
+        .collect();
+    let sep = if cfg!(windows) { ';' } else { ':' };
+
+    let mut kept = Vec::new();
+    let mut removed = Vec::new();
+
+    for raw in path_env.split(sep) {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let entry_path = Path::new(entry);
+        if valid_roots
+            .iter()
+            .any(|root| is_path_inside(entry_path, root))
+        {
+            removed.push(entry.to_string());
+        } else {
+            kept.push(entry.to_string());
+        }
+    }
+
+    (kept.join(&sep.to_string()), removed)
+}
+
+pub fn installed_bin_dir(tools_root: &Path) -> PathBuf {
+    tools_root.join("bin")
+}
+
+pub fn installed_exe_path(tools_root: &Path) -> PathBuf {
+    let exe_name = if cfg!(windows) { "thoth.exe" } else { "thoth" };
+    installed_bin_dir(tools_root).join(exe_name)
+}
+
+pub fn install_binary_to_dir(current_exe: &Path, install_dir: &Path) -> Result<PathBuf> {
+    let exe_name = current_exe
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("thoth.exe"));
+    let target = install_dir.join(exe_name);
+
+    if paths_equal(current_exe, &target) {
+        return Ok(target);
+    }
+
+    fs::create_dir_all(install_dir)
+        .with_context(|| format!("failed to create install dir {}", install_dir.display()))?;
+    fs::copy(current_exe, &target).with_context(|| {
+        format!(
+            "failed to copy {} to {}",
+            current_exe.display(),
+            target.display()
+        )
+    })?;
+    Ok(target)
+}
+
+pub fn ensure_whisper_binary(
+    target_bin: &Path,
+    has_nvidia_gpu: bool,
+    auto_confirm: bool,
+) -> Result<PathBuf> {
     if target_bin.is_file() {
         return Ok(target_bin.to_path_buf());
     }
@@ -111,15 +255,17 @@ pub fn ensure_whisper_binary(target_bin: &Path, has_nvidia_gpu: bool) -> Result<
         return Ok(found);
     }
 
-    let flavor = if has_nvidia_gpu { "CUDA GPU" } else { "CPU" };
-    let should_download = Confirm::new()
-        .with_prompt(format!(
-            "whisper-cli.exe was not found. Download whisper.cpp ({flavor} build) automatically?"
-        ))
-        .default(true)
-        .interact()?;
-    if !should_download {
-        return Ok(target_bin.to_path_buf());
+    if !auto_confirm {
+        let flavor = if has_nvidia_gpu { "CUDA GPU" } else { "CPU" };
+        let should_download = Confirm::new()
+            .with_prompt(format!(
+                "whisper-cli.exe was not found. Download whisper.cpp ({flavor} build) automatically?"
+            ))
+            .default(true)
+            .interact()?;
+        if !should_download {
+            return Ok(target_bin.to_path_buf());
+        }
     }
 
     let releases: Vec<GithubRelease> = fetch_github_json(WHISPER_RELEASES_API)?;
@@ -150,7 +296,7 @@ pub fn ensure_whisper_binary(target_bin: &Path, has_nvidia_gpu: bool) -> Result<
     Ok(final_bin)
 }
 
-pub fn ensure_ffmpeg_binary(target_bin: &Path) -> Result<PathBuf> {
+pub fn ensure_ffmpeg_binary(target_bin: &Path, auto_confirm: bool) -> Result<PathBuf> {
     if target_bin.is_file() {
         return Ok(target_bin.to_path_buf());
     }
@@ -158,12 +304,16 @@ pub fn ensure_ffmpeg_binary(target_bin: &Path) -> Result<PathBuf> {
         return Ok(found);
     }
 
-    let should_download = Confirm::new()
-        .with_prompt("ffmpeg.exe (for .ogg audio archiving) was not found. Download automatically?")
-        .default(true)
-        .interact()?;
-    if !should_download {
-        return Ok(target_bin.to_path_buf());
+    if !auto_confirm {
+        let should_download = Confirm::new()
+            .with_prompt(
+                "ffmpeg.exe (for .ogg audio archiving) was not found. Download automatically?",
+            )
+            .default(true)
+            .interact()?;
+        if !should_download {
+            return Ok(target_bin.to_path_buf());
+        }
     }
 
     let dest_dir = target_bin
@@ -185,7 +335,7 @@ pub fn ensure_ffmpeg_binary(target_bin: &Path) -> Result<PathBuf> {
     Ok(target_bin.to_path_buf())
 }
 
-pub fn ensure_ollama_binary(target_bin: &Path) -> Result<PathBuf> {
+pub fn ensure_ollama_binary(target_bin: &Path, auto_confirm: bool) -> Result<PathBuf> {
     if target_bin.is_file() {
         return Ok(target_bin.to_path_buf());
     }
@@ -193,12 +343,16 @@ pub fn ensure_ollama_binary(target_bin: &Path) -> Result<PathBuf> {
         return Ok(found);
     }
 
-    let should_download = Confirm::new()
-        .with_prompt("ollama.exe was not found. Download portable Ollama (~1.7 GB) automatically?")
-        .default(true)
-        .interact()?;
-    if !should_download {
-        return Ok(target_bin.to_path_buf());
+    if !auto_confirm {
+        let should_download = Confirm::new()
+            .with_prompt(
+                "ollama.exe was not found. Download portable Ollama (~1.7 GB) automatically?",
+            )
+            .default(true)
+            .interact()?;
+        if !should_download {
+            return Ok(target_bin.to_path_buf());
+        }
     }
 
     let release: GithubRelease = fetch_github_json(OLLAMA_LATEST_RELEASE_API)?;
@@ -227,9 +381,10 @@ pub fn ensure_ollama_binary(target_bin: &Path) -> Result<PathBuf> {
     Ok(final_bin)
 }
 
-pub fn maybe_add_exe_dir_to_user_path() -> Result<()> {
+pub fn ensure_installed_in_user_path(tools_root: &Path, auto_confirm: bool) -> Result<()> {
     #[cfg(not(windows))]
     {
+        let _ = (tools_root, auto_confirm);
         Ok(())
     }
 
@@ -242,35 +397,129 @@ pub fn maybe_add_exe_dir_to_user_path() -> Result<()> {
             return Ok(());
         };
 
+        let install_dir = installed_bin_dir(tools_root);
+        let install_bin = installed_exe_path(tools_root);
+        let running_from_install_dir = paths_equal(&exe, &install_bin);
+
         let current_proc_path = std::env::var("PATH").unwrap_or_default();
         let user_path = read_windows_user_path().unwrap_or_default();
-        if path_contains_dir(&user_path, exe_dir) || path_contains_dir(&current_proc_path, exe_dir)
+        let install_dir_on_path = path_contains_dir(&user_path, &install_dir);
+        let exe_dir_on_path = path_contains_dir(&user_path, exe_dir)
+            || path_contains_dir(&current_proc_path, exe_dir);
+
+        if running_from_install_dir {
+            if !install_dir_on_path {
+                let should_add = auto_confirm
+                    || Confirm::new()
+                        .with_prompt(format!(
+                            "Add '{}' to your Windows User PATH so you can run `thoth` from any terminal?",
+                            install_dir.display()
+                        ))
+                        .default(true)
+                        .interact()?;
+                if should_add {
+                    add_dir_to_windows_user_path(&install_dir, &user_path)?;
+                    if !auto_confirm {
+                        println!(
+                            "  ✓ Added {} to Windows User PATH (open a new terminal to run `thoth` anywhere).",
+                            install_dir.display()
+                        );
+                    }
+                }
+            }
+            let _ = register_windows_uninstaller(tools_root, &install_bin);
+            return Ok(());
+        }
+
+        if exe_dir_on_path && !auto_confirm {
+            return Ok(());
+        }
+
+        if !auto_confirm {
+            let prompt = if install_dir_on_path {
+                format!(
+                    "Copy thoth.exe into '{}' (already in your User PATH)?",
+                    install_dir.display()
+                )
+            } else {
+                format!(
+                    "Install thoth.exe to '{}' and add it to your Windows User PATH?",
+                    install_dir.display()
+                )
+            };
+
+            let should_install = Confirm::new()
+                .with_prompt(prompt)
+                .default(true)
+                .interact()?;
+            if !should_install {
+                return Ok(());
+            }
+        }
+
+        let installed = install_binary_to_dir(&exe, &install_dir)?;
+        if !auto_confirm {
+            println!("  ✓ Installed thoth.exe -> {}", installed.display());
+        }
+
+        if !install_dir_on_path {
+            add_dir_to_windows_user_path(&install_dir, &user_path)?;
+            if !auto_confirm {
+                println!(
+                    "  ✓ Added {} to Windows User PATH (you can safely delete the downloaded folder and run `thoth` from any new terminal).",
+                    install_dir.display()
+                );
+            }
+        }
+
+        if let Err(err) = register_windows_uninstaller(tools_root, &installed)
+            && !auto_confirm
         {
-            return Ok(());
+            eprintln!("  ! Could not register Windows Apps uninstaller entry: {err:#}");
         }
-
-        let should_add = Confirm::new()
-            .with_prompt(format!(
-                "Add '{}' to your Windows User PATH so you can run `thoth` from any terminal?",
-                exe_dir.display()
-            ))
-            .default(true)
-            .interact()?;
-        if !should_add {
-            return Ok(());
-        }
-
-        add_dir_to_windows_user_path(exe_dir, &user_path)?;
-        println!(
-            "  ✓ Added {} to Windows User PATH (open a new terminal to run `thoth` anywhere).",
-            exe_dir.display()
-        );
         Ok(())
     }
 }
 
 #[cfg(windows)]
-fn read_windows_user_path() -> Result<String> {
+pub fn read_windows_user_env(name: &str) -> Option<String> {
+    let output = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "[Environment]::GetEnvironmentVariable($env:THOTH_ENV_NAME, 'User')",
+        ])
+        .env("THOTH_ENV_NAME", name)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let val = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if val.is_empty() { None } else { Some(val) }
+}
+
+#[cfg(windows)]
+pub fn remove_windows_user_env(name: &str) -> Result<bool> {
+    if read_windows_user_env(name).is_none() {
+        return Ok(false);
+    }
+    let status = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "[Environment]::SetEnvironmentVariable($env:THOTH_ENV_NAME, $null, 'User')",
+        ])
+        .env("THOTH_ENV_NAME", name)
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .with_context(|| format!("failed to remove Windows User env var {name}"))?;
+    if !status.success() {
+        bail!("PowerShell exited with {status} while removing User env var {name}");
+    }
+    Ok(true)
+}
+
+#[cfg(windows)]
+pub fn read_windows_user_path() -> Result<String> {
     let output = Command::new("powershell")
         .args([
             "-NoProfile",
@@ -284,21 +533,14 @@ fn read_windows_user_path() -> Result<String> {
 }
 
 #[cfg(windows)]
-fn add_dir_to_windows_user_path(dir: &Path, existing_user_path: &str) -> Result<()> {
-    let dir_str = dir.to_string_lossy();
-    let new_path = if existing_user_path.trim().is_empty() {
-        dir_str.to_string()
-    } else {
-        format!("{};{}", existing_user_path.trim_end_matches(';'), dir_str)
-    };
-
+pub fn write_windows_user_path(new_path: &str) -> Result<()> {
     let status = Command::new("powershell")
         .args([
             "-NoProfile",
             "-Command",
             "[Environment]::SetEnvironmentVariable('Path', $env:THOTH_NEW_USER_PATH, 'User')",
         ])
-        .env("THOTH_NEW_USER_PATH", &new_path)
+        .env("THOTH_NEW_USER_PATH", new_path)
         .creation_flags(CREATE_NO_WINDOW)
         .status()
         .context("failed to update Windows User PATH")?;
@@ -306,6 +548,79 @@ fn add_dir_to_windows_user_path(dir: &Path, existing_user_path: &str) -> Result<
         bail!("PowerShell exited with {status} while updating User PATH");
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn add_dir_to_windows_user_path(dir: &Path, existing_user_path: &str) -> Result<()> {
+    let dir_str = dir.to_string_lossy();
+    let new_path = if existing_user_path.trim().is_empty() {
+        dir_str.to_string()
+    } else {
+        format!("{};{}", existing_user_path.trim_end_matches(';'), dir_str)
+    };
+    write_windows_user_path(&new_path)
+}
+
+#[cfg(windows)]
+pub fn register_windows_uninstaller(tools_root: &Path, install_bin: &Path) -> Result<()> {
+    let script = format!(
+        concat!(
+            "$p = '{reg}'; ",
+            "New-Item -Path $p -Force | Out-Null; ",
+            "Set-ItemProperty -Path $p -Name 'DisplayName' -Value 'Thoth'; ",
+            "Set-ItemProperty -Path $p -Name 'DisplayVersion' -Value $env:THOTH_REG_VERSION; ",
+            "Set-ItemProperty -Path $p -Name 'Publisher' -Value 'Rafael Dias Garcia'; ",
+            "Set-ItemProperty -Path $p -Name 'DisplayIcon' -Value $env:THOTH_REG_ICON; ",
+            "Set-ItemProperty -Path $p -Name 'InstallLocation' -Value $env:THOTH_REG_LOC; ",
+            "Set-ItemProperty -Path $p -Name 'UninstallString' -Value $env:THOTH_REG_UNINSTALL; ",
+            "Set-ItemProperty -Path $p -Name 'NoModify' -Type DWord -Value 1; ",
+            "Set-ItemProperty -Path $p -Name 'NoRepair' -Type DWord -Value 1"
+        ),
+        reg = UNINSTALL_REG_PATH
+    );
+
+    let uninstall_cmd = format!("\"{}\" uninstall", install_bin.display());
+    let status = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .env("THOTH_REG_VERSION", env!("CARGO_PKG_VERSION"))
+        .env("THOTH_REG_ICON", install_bin.as_os_str())
+        .env("THOTH_REG_LOC", tools_root.as_os_str())
+        .env("THOTH_REG_UNINSTALL", &uninstall_cmd)
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .context("failed to write Windows Uninstall registry entry")?;
+    if !status.success() {
+        bail!("PowerShell exited with {status} while writing Uninstall registry entry");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn has_windows_uninstaller_registration() -> bool {
+    let script = format!("if (Test-Path '{UNINSTALL_REG_PATH}') {{ exit 0 }} else {{ exit 1 }}");
+    Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(windows)]
+pub fn unregister_windows_uninstaller() -> Result<bool> {
+    if !has_windows_uninstaller_registration() {
+        return Ok(false);
+    }
+    let script =
+        format!("Remove-Item -Path '{UNINSTALL_REG_PATH}' -Recurse -Force -ErrorAction Stop");
+    let status = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .context("failed to remove Windows Uninstall registry entry")?;
+    if !status.success() {
+        bail!("PowerShell exited with {status} while removing Uninstall registry entry");
+    }
+    Ok(true)
 }
 
 fn fetch_github_json<T: for<'de> Deserialize<'de>>(url: &str) -> Result<T> {
@@ -346,7 +661,7 @@ pub fn download_file_with_progress(url: &str, dest: &Path, label: &str) -> Resul
     let pb = if total_bytes > 0 {
         let bar = ProgressBar::new(total_bytes);
         let style = ProgressStyle::with_template(
-            "  {spinner:.cyan} [{elapsed_precise}] {msg} [{bar:24.cyan/dim}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})",
+            "  {spinner:.cyan} {msg} [{bar:18.cyan/dim}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta})",
         )
         .unwrap_or_else(|_| ProgressStyle::default_bar())
         .progress_chars("=> ");
@@ -354,14 +669,13 @@ pub fn download_file_with_progress(url: &str, dest: &Path, label: &str) -> Resul
         bar
     } else {
         let bar = ProgressBar::new_spinner();
-        let style = ProgressStyle::with_template(
-            "  {spinner:.cyan} [{elapsed_precise}] {msg} {bytes} ({bytes_per_sec})",
-        )
-        .unwrap_or_else(|_| ProgressStyle::default_spinner());
+        let style =
+            ProgressStyle::with_template("  {spinner:.cyan} {msg} {bytes} ({bytes_per_sec})")
+                .unwrap_or_else(|_| ProgressStyle::default_spinner());
         bar.set_style(style);
         bar
     };
-    pb.set_message(format!("Downloading {label}"));
+    pb.set_message(format!("Downloading {}", truncate_chars(label, 24)));
 
     let tmp_path = dest.with_extension("part");
     let mut file = File::create(&tmp_path)
@@ -390,7 +704,6 @@ pub fn download_file_with_progress(url: &str, dest: &Path, label: &str) -> Resul
 
     fs::rename(&tmp_path, dest)
         .with_context(|| format!("failed to move downloaded file to {}", dest.display()))?;
-    println!("  ✓ Downloaded {label} -> {}", dest.display());
     Ok(())
 }
 
@@ -422,7 +735,6 @@ fn extract_flat_binaries(zip_path: &Path, dest_dir: &Path) -> Result<()> {
     })();
     spinner.finish_and_clear();
     result?;
-    println!("  ✓ Extracted whisper.cpp -> {}", dest_dir.display());
     Ok(())
 }
 
@@ -463,7 +775,6 @@ pub fn extract_single_file_by_name(
     })();
     spinner.finish_and_clear();
     result?;
-    println!("  ✓ Extracted {target_filename} -> {}", dest_file.display());
     Ok(())
 }
 
@@ -492,7 +803,6 @@ fn extract_full_archive(zip_path: &Path, dest_dir: &Path) -> Result<()> {
     })();
     spinner.finish_and_clear();
     result?;
-    println!("  ✓ Extracted Ollama -> {}", dest_dir.display());
     Ok(())
 }
 
@@ -610,5 +920,83 @@ mod tests {
         let bytes = fs::read(&out_bin).expect("read extracted");
 
         assert_eq!(bytes, b"fake-ffmpeg-binary");
+    }
+
+    #[test]
+    fn removes_matching_directories_and_subdirectories_from_path_preserving_others() {
+        let path_env = if cfg!(windows) {
+            r"C:\Windows\System32;D:\tools\thoth\bin\;D:\tools\thoth\whisper;D:\tools\cargo\bin;D:\tools\ollama;d:\tools\thoth"
+        } else {
+            "/usr/bin:/opt/thoth/bin/:/opt/thoth/whisper:/usr/local/bin:/opt/thoth"
+        };
+        let to_remove = if cfg!(windows) {
+            vec![PathBuf::from(r"D:\tools\thoth")]
+        } else {
+            vec![PathBuf::from("/opt/thoth")]
+        };
+
+        let (cleaned, removed) = remove_dirs_from_path(path_env, &to_remove);
+
+        let expected = if cfg!(windows) {
+            r"C:\Windows\System32;D:\tools\cargo\bin;D:\tools\ollama"
+        } else {
+            "/usr/bin:/usr/local/bin"
+        };
+        assert_eq!(cleaned, expected);
+        assert_eq!(removed.len(), 3);
+    }
+
+    #[test]
+    fn finds_matching_path_entries_case_insensitively_on_windows() {
+        let path_env = if cfg!(windows) {
+            r"C:\Windows\System32;C:\Users\Alice\AppData\Local\thoth\bin\"
+        } else {
+            "/usr/bin:/opt/thoth/bin/"
+        };
+        let candidates = if cfg!(windows) {
+            vec![
+                PathBuf::from(r"c:\users\alice\appdata\local\thoth\bin"),
+                PathBuf::from(r"C:\missing\dir"),
+            ]
+        } else {
+            vec![
+                PathBuf::from("/opt/thoth/bin"),
+                PathBuf::from("/missing/dir"),
+            ]
+        };
+
+        let matches = find_matching_path_entries(path_env, &candidates);
+
+        assert_eq!(matches.len(), 1);
+    }
+
+    #[test]
+    fn installs_binary_into_target_bin_directory() {
+        let dir = tempdir().expect("tempdir");
+        let src_exe = dir.path().join("downloads").join("thoth.exe");
+        let install_dir = dir.path().join("tools").join("bin");
+        fs::create_dir_all(src_exe.parent().expect("parent")).expect("mkdir src");
+        fs::write(&src_exe, b"fake-thoth-exe").expect("write src");
+
+        let installed = install_binary_to_dir(&src_exe, &install_dir).expect("install");
+        let bytes = fs::read(&installed).expect("read installed");
+
+        assert_eq!(installed, install_dir.join("thoth.exe"));
+        assert_eq!(bytes, b"fake-thoth-exe");
+    }
+
+    #[test]
+    fn skips_copy_when_binary_is_already_in_install_directory() {
+        let dir = tempdir().expect("tempdir");
+        let install_dir = dir.path().join("bin");
+        let exe = install_dir.join("thoth.exe");
+        fs::create_dir_all(&install_dir).expect("mkdir bin");
+        fs::write(&exe, b"existing-binary").expect("write exe");
+
+        let installed = install_binary_to_dir(&exe, &install_dir).expect("install");
+        let bytes = fs::read(&installed).expect("read installed");
+
+        assert_eq!(installed, exe);
+        assert_eq!(bytes, b"existing-binary");
     }
 }

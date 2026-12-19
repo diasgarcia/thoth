@@ -8,17 +8,23 @@ use clap::{Parser, Subcommand};
     version,
     about = "Record calls locally, transcribe with Whisper, and synthesize Obsidian Markdown via Ollama",
     long_about = None,
-    after_help = "Examples:\n  thoth start                  Start a background recording (mic + system audio)\n  thoth start api-alignment    Start a named recording\n  thoth status                 Show active recording and pending queue\n  thoth stop                   Stop the active recording cleanly\n  thoth process                Transcribe and summarize all pending recordings\n  thoth process --last         Process only the most recent recording\n  thoth process --last 2       Process the 2 most recent recordings\n  thoth config                 Re-run interactive setup (vault, models, language)"
+    after_help = "Examples:\n  thoth ui                     Open the interactive Control Center (record, process, status, config)\n  thoth start                  Start a background recording (mic + system audio)\n  thoth start api-alignment    Start a named recording\n  thoth status                 Show active recording and pending queue\n  thoth stop                   Stop the active recording cleanly\n  thoth process                Transcribe and summarize all pending recordings\n  thoth process --last         Process only the most recent recording\n  thoth process --last 2       Process the 2 most recent recordings\n  thoth config                 Re-run interactive setup (vault, models, language)\n  thoth uninstall              Interactive uninstaller (tools, config, PATH, and optional vault)"
 )]
 pub struct Cli {
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
 }
 
 #[derive(Debug, Subcommand, PartialEq, Eq)]
 pub enum Command {
+    /// Open interactive Control Center (live recording timer, queue picker, status, config)
+    Ui,
+
     /// Run interactive setup (vault path, Whisper & Ollama models, language)
     Config,
+
+    /// Uninstall thoth (remove tools, config, PATH entry, and optionally vault data)
+    Uninstall,
 
     /// Start recording microphone and system audio in the background
     Start {
@@ -59,10 +65,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_no_subcommand_as_none() {
+        let cli = Cli::try_parse_from(["thoth"]).expect("should parse");
+
+        assert_eq!(cli.command, None);
+    }
+
+    #[test]
+    fn parses_uninstall_subcommand() {
+        let cli = Cli::try_parse_from(["thoth", "uninstall"]).expect("should parse");
+
+        assert_eq!(cli.command, Some(Command::Uninstall));
+    }
+
+    #[test]
+    fn parses_ui_subcommand() {
+        let cli = Cli::try_parse_from(["thoth", "ui"]).expect("should parse");
+
+        assert_eq!(cli.command, Some(Command::Ui));
+    }
+
+    #[test]
     fn parses_start_without_name() {
         let cli = Cli::try_parse_from(["thoth", "start"]).expect("should parse");
 
-        assert_eq!(cli.command, Command::Start { name: None });
+        assert_eq!(cli.command, Some(Command::Start { name: None }));
     }
 
     #[test]
@@ -71,9 +98,9 @@ mod tests {
 
         assert_eq!(
             cli.command,
-            Command::Start {
+            Some(Command::Start {
                 name: Some("sprint-review".to_string())
-            }
+            })
         );
     }
 
@@ -83,11 +110,11 @@ mod tests {
 
         assert_eq!(
             cli.command,
-            Command::Process {
+            Some(Command::Process {
                 last: None,
                 keep_audio: false,
                 delete_audio: false,
-            }
+            })
         );
     }
 
@@ -97,11 +124,11 @@ mod tests {
 
         assert_eq!(
             cli.command,
-            Command::Process {
+            Some(Command::Process {
                 last: Some(1),
                 keep_audio: false,
                 delete_audio: false,
-            }
+            })
         );
     }
 
@@ -111,11 +138,11 @@ mod tests {
 
         assert_eq!(
             cli.command,
-            Command::Process {
+            Some(Command::Process {
                 last: Some(3),
                 keep_audio: false,
                 delete_audio: false,
-            }
+            })
         );
     }
 }

@@ -1,41 +1,135 @@
+pub mod dashboard;
 pub mod process;
 pub mod record;
+pub mod uninstall;
+
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use clap::CommandFactory;
 
 use crate::cli::{Cli, Command};
 use crate::config::{Config, run_setup_wizard};
+use crate::ui::{PanelLine, PinnedScreen};
 
-pub fn run(cli: Cli) -> Result<()> {
+#[derive(Debug, Default)]
+pub struct RunOutcome {
+    pub pause_on_exit: bool,
+    pub deferred_cleanup_paths: Vec<PathBuf>,
+}
+
+pub fn run(cli: Cli, own_console: bool) -> Result<RunOutcome> {
     match cli.command {
-        Command::Config => {
-            let path = Config::default_config_path()?;
-            let existing = Config::load(&path)?;
-            let updated = run_setup_wizard(existing.as_ref())?;
-            updated.save(&path)?;
-            println!("\nConfiguration saved to {}", path.display());
-            Ok(())
-        }
-        Command::Start { name } => {
+        None => run_no_subcommand(own_console),
+        Some(Command::Ui) => {
             let cfg = Config::load_or_run_wizard()?;
-            record::start(&cfg, name)
+            let outcome = dashboard::run_dashboard(cfg, own_console)?;
+            Ok(RunOutcome {
+                pause_on_exit: own_console && !outcome.deferred_cleanup_paths.is_empty(),
+                deferred_cleanup_paths: outcome.deferred_cleanup_paths,
+            })
         }
-        Command::Status => {
+        Some(Command::Config) => {
+            let mut screen = PinnedScreen::new("Interactive Setup & Installer", own_console);
+            run_config_command(&mut screen)?;
+            Ok(RunOutcome {
+                pause_on_exit: own_console,
+                deferred_cleanup_paths: Vec::new(),
+            })
+        }
+        Some(Command::Uninstall) => {
+            let mut screen = PinnedScreen::new("Interactive Uninstaller", own_console);
+            let uninstall_outcome = uninstall::run_uninstall(&mut screen)?;
+            Ok(RunOutcome {
+                pause_on_exit: own_console,
+                deferred_cleanup_paths: uninstall_outcome.deferred_cleanup_paths,
+            })
+        }
+        Some(Command::Start { name }) => {
             let cfg = Config::load_or_run_wizard()?;
-            record::status(&cfg)
+            record::start(&cfg, name)?;
+            Ok(RunOutcome::default())
         }
-        Command::Stop => {
+        Some(Command::Status) => {
             let cfg = Config::load_or_run_wizard()?;
-            record::stop(&cfg)
+            record::status(&cfg)?;
+            Ok(RunOutcome::default())
         }
-        Command::Process {
+        Some(Command::Stop) => {
+            let cfg = Config::load_or_run_wizard()?;
+            record::stop(&cfg)?;
+            Ok(RunOutcome::default())
+        }
+        Some(Command::Process {
             last,
             keep_audio,
             delete_audio,
-        } => {
+        }) => {
             let cfg = Config::load_or_run_wizard()?;
-            process::run_process(&cfg, last, keep_audio, delete_audio)
+            process::run_process(&cfg, last, keep_audio, delete_audio)?;
+            Ok(RunOutcome::default())
         }
-        Command::RecordDaemon { session_dir } => record::run_daemon(&session_dir),
+        Some(Command::RecordDaemon { session_dir }) => {
+            record::run_daemon(&session_dir)?;
+            Ok(RunOutcome::default())
+        }
     }
+}
+
+fn run_no_subcommand(own_console: bool) -> Result<RunOutcome> {
+    if !own_console {
+        Cli::command().print_help()?;
+        println!();
+        return Ok(RunOutcome::default());
+    }
+
+    let config_path = Config::default_config_path()?;
+    let existing = Config::load(&config_path)?;
+
+    let Some(cfg) = existing else {
+        let mut screen = PinnedScreen::new("Interactive Setup & Installer", true);
+        if let Some(updated) = run_setup_wizard(None, Some(&mut screen))? {
+            updated.save(&config_path)?;
+            screen.render_panel(&quick_start_panel("✓ Installation complete!", &config_path));
+        } else {
+            screen.render_panel(&[PanelLine::dim("Setup cancelled. Nothing was modified.")]);
+        }
+        return Ok(RunOutcome {
+            pause_on_exit: true,
+            deferred_cleanup_paths: Vec::new(),
+        });
+    };
+
+    let outcome = dashboard::run_dashboard(cfg, true)?;
+    Ok(RunOutcome {
+        pause_on_exit: !outcome.deferred_cleanup_paths.is_empty(),
+        deferred_cleanup_paths: outcome.deferred_cleanup_paths,
+    })
+}
+
+fn run_config_command(screen: &mut PinnedScreen) -> Result<()> {
+    let path = Config::default_config_path()?;
+    let existing = Config::load(&path)?;
+    if let Some(updated) = run_setup_wizard(existing.as_ref(), Some(screen))? {
+        updated.save(&path)?;
+        screen.render_panel(&quick_start_panel("✓ Configuration saved!", &path));
+    } else {
+        screen.render_panel(&[PanelLine::dim("Setup cancelled. Nothing was modified.")]);
+    }
+    Ok(())
+}
+
+fn quick_start_panel(heading: &str, config_path: &Path) -> Vec<PanelLine> {
+    vec![
+        PanelLine::green(heading),
+        PanelLine::dim(format!("Config: {}", config_path.display())),
+        PanelLine::empty(),
+        PanelLine::bold("Quick start (open a new terminal):"),
+        PanelLine::normal("  thoth ui            Interactive Control Center"),
+        PanelLine::normal("  thoth start [name]  Record mic + call"),
+        PanelLine::normal("  thoth status        Active rec & queue"),
+        PanelLine::normal("  thoth stop          Stop & enqueue"),
+        PanelLine::normal("  thoth process       Transcribe + Obsidian"),
+        PanelLine::normal("  thoth uninstall     Remove thoth"),
+    ]
 }

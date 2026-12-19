@@ -95,6 +95,24 @@ struct ModelItem {
     name: String,
 }
 
+#[derive(Serialize)]
+struct PullBody<'a> {
+    name: &'a str,
+    stream: bool,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+struct PullChunk {
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    total: Option<u64>,
+    #[serde(default)]
+    completed: Option<u64>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
 impl OllamaClient {
     pub fn new(base_url: &str, model: &str, ollama_bin: PathBuf) -> Self {
         Self {
@@ -171,19 +189,74 @@ impl OllamaClient {
         Ok(resp.models.into_iter().map(|m| m.name).collect())
     }
 
-    pub fn pull_model(ollama_bin: &Path, model: &str) -> Result<()> {
-        let mut cmd = Command::new(ollama_bin);
-        cmd.args(["pull", model]);
-        apply_portable_models_env(&mut cmd, ollama_bin);
-        let status = cmd.status().with_context(|| {
-            format!(
-                "failed to run `{}` pull (run `thoth config` to install Ollama)",
-                ollama_bin.display()
-            )
-        })?;
-        if !status.success() {
-            bail!("`ollama pull {model}` exited with {status}");
+    pub fn pull_model(&self, model: &str) -> Result<()> {
+        self.ensure_running()?;
+
+        let url = format!("{}/api/pull", self.base_url);
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(300))
+            .build();
+
+        let pb = new_spinner(&format!("Pulling {model}..."));
+        let resp = match agent.post(&url).send_json(PullBody {
+            name: model,
+            stream: true,
+        }) {
+            Ok(resp) => resp,
+            Err(err) => {
+                pb.finish_and_clear();
+                return Err(err).with_context(|| format!("failed to pull '{model}' via {url}"));
+            }
+        };
+
+        let bar_style = ProgressStyle::with_template(
+            "  {spinner:.cyan} {msg} [{bar:18.cyan/dim}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta})",
+        )
+        .unwrap_or_else(|_| ProgressStyle::default_bar())
+        .progress_chars("=> ");
+        let spinner_style = ProgressStyle::with_template("  {spinner:.cyan} {msg}")
+            .unwrap_or_else(|_| ProgressStyle::default_spinner());
+
+        let mut using_bar = false;
+        let reader = BufReader::new(resp.into_reader());
+        for line in reader.lines() {
+            let line = match line {
+                Ok(l) => l,
+                Err(err) => {
+                    pb.finish_and_clear();
+                    return Err(err).context("interrupted while reading Ollama pull stream");
+                }
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(chunk) = serde_json::from_str::<PullChunk>(trimmed) else {
+                continue;
+            };
+            if let Some(err_msg) = chunk.error {
+                pb.finish_and_clear();
+                bail!("ollama pull '{model}' failed: {err_msg}");
+            }
+            if let Some(total) = chunk.total.filter(|&t| t > 0) {
+                if !using_bar {
+                    pb.set_style(bar_style.clone());
+                    using_bar = true;
+                }
+                pb.set_length(total);
+                pb.set_position(chunk.completed.unwrap_or(0));
+                pb.set_message(format!("Pulling {model}"));
+            } else if !chunk.status.is_empty() {
+                if using_bar {
+                    pb.set_style(spinner_style.clone());
+                    using_bar = false;
+                }
+                pb.set_message(format!("Pulling {model}: {}", chunk.status));
+            }
         }
+
+        pb.finish_and_clear();
         Ok(())
     }
 }
@@ -352,5 +425,17 @@ mod tests {
         assert_eq!(medium_ctx, 8_192);
         assert_eq!(long_ctx, 12_288);
         assert_eq!(huge_ctx, 16_384);
+    }
+
+    #[test]
+    fn parses_streaming_ollama_pull_progress_chunk() {
+        let line = r#"{"status":"pulling layer","total":4700000000,"completed":1200000000}"#;
+
+        let chunk: PullChunk = serde_json::from_str(line).expect("parse pull chunk");
+
+        assert_eq!(chunk.status, "pulling layer");
+        assert_eq!(chunk.total, Some(4_700_000_000));
+        assert_eq!(chunk.completed, Some(1_200_000_000));
+        assert_eq!(chunk.error, None);
     }
 }

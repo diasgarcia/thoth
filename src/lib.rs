@@ -5,4 +5,5 @@ pub mod config;
 pub mod llm;
 pub mod setup;
 pub mod transcribe;
+pub mod ui;
 pub mod vault;

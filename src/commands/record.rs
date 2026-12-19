@@ -11,18 +11,50 @@ use crate::audio::record_session_until_stop;
 use crate::config::Config;
 use crate::vault::markdown::format_duration;
 use crate::vault::{
-    ActiveRecording, QUEUE_DIR_NAME, STOP_FILE_NAME, SessionMeta, SessionStatus, build_session_id,
-    clear_active_recording, ensure_vault_layout, list_pending_sessions, read_active_recording,
-    read_session_meta, write_active_recording, write_session_meta,
+    ActiveRecording, QUEUE_DIR_NAME, QueuedSession, STOP_FILE_NAME, SessionMeta, SessionStatus,
+    build_session_id, clear_active_recording, ensure_vault_layout, list_pending_sessions,
+    read_active_recording, read_session_meta, write_active_recording, write_session_meta,
 };
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
-const DETACHED_FLAGS: u32 = 0x0000_0200 | 0x0000_0008 | 0x0800_0000;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-pub fn start(cfg: &Config, name: Option<String>) -> Result<()> {
+#[cfg(windows)]
+const DETACHED_FLAGS: u32 = 0x0000_0200 | 0x0000_0008 | CREATE_NO_WINDOW;
+
+#[derive(Debug, Clone)]
+pub struct StatusSnapshot {
+    pub active: Option<ActiveRecording>,
+    pub cleaned_stale: bool,
+    pub pending: Vec<QueuedSession>,
+}
+
+pub fn inspect_status(cfg: &Config) -> Result<StatusSnapshot> {
+    ensure_vault_layout(&cfg.vault_dir)?;
+
+    let mut cleaned_stale = false;
+    let active = match read_active_recording(&cfg.vault_dir)? {
+        Some(active) if is_process_alive(active.pid) => Some(active),
+        Some(_) => {
+            clear_active_recording(&cfg.vault_dir)?;
+            cleaned_stale = true;
+            None
+        }
+        None => None,
+    };
+
+    let pending = list_pending_sessions(&cfg.vault_dir)?;
+    Ok(StatusSnapshot {
+        active,
+        cleaned_stale,
+        pending,
+    })
+}
+
+pub fn start_recording(cfg: &Config, name: Option<String>) -> Result<ActiveRecording> {
     ensure_vault_layout(&cfg.vault_dir)?;
 
     if let Some(active) = read_active_recording(&cfg.vault_dir)? {
@@ -43,7 +75,7 @@ pub fn start(cfg: &Config, name: Option<String>) -> Result<()> {
         .with_context(|| format!("failed to create session dir {}", session_dir.display()))?;
 
     let meta = SessionMeta {
-        id: session_id.clone(),
+        id: session_id,
         started_at,
         ended_at: None,
         name: name.clone(),
@@ -68,56 +100,15 @@ pub fn start(cfg: &Config, name: Option<String>) -> Result<()> {
 
     let active = ActiveRecording {
         pid: child.id(),
-        session_dir: session_dir.clone(),
+        session_dir,
         started_at,
         name,
     };
     write_active_recording(&cfg.vault_dir, &active)?;
-
-    println!("Recording started: {session_id}");
-    println!(
-        "Capturing microphone ({}) + system audio in background.",
-        cfg.speaker_name
-    );
-    println!("Run `thoth stop` when finished.");
-    Ok(())
+    Ok(active)
 }
 
-pub fn status(cfg: &Config) -> Result<()> {
-    ensure_vault_layout(&cfg.vault_dir)?;
-
-    match read_active_recording(&cfg.vault_dir)? {
-        Some(active) if is_process_alive(active.pid) => {
-            let elapsed = (Local::now() - active.started_at).num_seconds().max(0) as u64;
-            println!(
-                "Active recording: {} (elapsed: {}, pid: {})",
-                active
-                    .session_dir
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| active.session_dir.display().to_string()),
-                format_duration(elapsed),
-                active.pid
-            );
-        }
-        Some(_) => {
-            clear_active_recording(&cfg.vault_dir)?;
-            println!("Active recording: none (cleaned up stale state)");
-        }
-        None => {
-            println!("Active recording: none");
-        }
-    }
-
-    let pending = list_pending_sessions(&cfg.vault_dir)?;
-    println!("Pending queue: {} recording(s)", pending.len());
-    for s in &pending {
-        println!("  - {}", s.meta.id);
-    }
-    Ok(())
-}
-
-pub fn stop(cfg: &Config) -> Result<()> {
+pub fn stop_recording(cfg: &Config) -> Result<(String, u64)> {
     ensure_vault_layout(&cfg.vault_dir)?;
 
     let Some(active) = read_active_recording(&cfg.vault_dir)? else {
@@ -151,6 +142,56 @@ pub fn stop(cfg: &Config) -> Result<()> {
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
 
+    Ok((name, elapsed))
+}
+
+pub fn start(cfg: &Config, name: Option<String>) -> Result<()> {
+    let active = start_recording(cfg, name)?;
+    let session_id = active
+        .session_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| active.session_dir.display().to_string());
+
+    println!("Recording started: {session_id}");
+    println!(
+        "Capturing microphone ({}) + system audio in background.",
+        cfg.speaker_name
+    );
+    println!("Run `thoth stop` when finished.");
+    Ok(())
+}
+
+pub fn status(cfg: &Config) -> Result<()> {
+    let snap = inspect_status(cfg)?;
+
+    if let Some(active) = snap.active {
+        let elapsed = (Local::now() - active.started_at).num_seconds().max(0) as u64;
+        println!(
+            "Active recording: {} (elapsed: {}, pid: {})",
+            active
+                .session_dir
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| active.session_dir.display().to_string()),
+            format_duration(elapsed),
+            active.pid
+        );
+    } else if snap.cleaned_stale {
+        println!("Active recording: none (cleaned up stale state)");
+    } else {
+        println!("Active recording: none");
+    }
+
+    println!("Pending queue: {} recording(s)", snap.pending.len());
+    for s in &snap.pending {
+        println!("  - {}", s.meta.id);
+    }
+    Ok(())
+}
+
+pub fn stop(cfg: &Config) -> Result<()> {
+    let (name, elapsed) = stop_recording(cfg)?;
     println!(
         "Recording stopped: {name} (duration: {})",
         format_duration(elapsed)
@@ -171,11 +212,12 @@ pub fn run_daemon(session_dir: &Path) -> Result<()> {
     capture_res
 }
 
-fn is_process_alive(pid: u32) -> bool {
+pub fn is_process_alive(pid: u32) -> bool {
     #[cfg(windows)]
     {
         let output = Command::new("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .creation_flags(CREATE_NO_WINDOW)
             .output();
         match output {
             Ok(out) => {
