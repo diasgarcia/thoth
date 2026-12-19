@@ -172,6 +172,42 @@ pub fn compress_wav_to_ogg(ffmpeg_bin: &Path, wav_path: &Path, ogg_path: &Path) 
     Ok(())
 }
 
+pub fn decode_ogg_to_wav_16k(ffmpeg_bin: &Path, ogg_path: &Path, wav_path: &Path) -> Result<()> {
+    if !ogg_path.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = wav_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut cmd = Command::new(ffmpeg_bin);
+    cmd.args(["-y", "-i"])
+        .arg(ogg_path)
+        .args(["-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
+        .arg(wav_path);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let output = cmd
+        .output()
+        .with_context(|| format!("failed to launch ffmpeg at {}", ffmpeg_bin.display()))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "ffmpeg decode exited with {}: {}",
+            output.status,
+            stderr.trim()
+        );
+    }
+
+    Ok(())
+}
+
 pub fn record_session_until_stop(session_dir: &Path) -> Result<()> {
     #[cfg(windows)]
     {

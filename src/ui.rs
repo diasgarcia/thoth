@@ -192,6 +192,8 @@ impl SelectOption {
 enum NavKey {
     Up,
     Down,
+    Space,
+    ToggleAll,
     Enter,
     Escape,
     Interrupt,
@@ -434,6 +436,7 @@ impl PinnedScreen {
                     Some(NavKey::Escape | NavKey::Interrupt) => {
                         return Ok(SelectOutcome::Cancelled);
                     }
+                    Some(NavKey::Space | NavKey::ToggleAll) => continue,
                 }
             }
         }
@@ -450,6 +453,86 @@ impl PinnedScreen {
             .default(selected)
             .interact()?;
         Ok(SelectOutcome::Selected(pick))
+    }
+
+    pub fn multi_select_with_live_panel<F>(
+        &mut self,
+        prompt: &str,
+        labels: &[String],
+        mut build_panel: F,
+    ) -> Result<Option<Vec<usize>>>
+    where
+        F: FnMut(usize, &[bool]) -> Vec<PanelLine>,
+    {
+        if labels.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let mut selected = 0usize;
+        let mut checked = vec![false; labels.len()];
+
+        #[cfg(windows)]
+        if self.ansi_enabled && has_interactive_console_input() {
+            let _raw = RawInputGuard::enter();
+            let _cursor = CursorGuard::hide(true);
+            loop {
+                let mut panel = build_panel(selected, &checked);
+                if panel.len() < 18 {
+                    panel.push(PanelLine::empty());
+                }
+                let count = checked.iter().filter(|&&c| c).count();
+                let count_tag = if count > 0 {
+                    format!(" ({count} selected)")
+                } else {
+                    String::new()
+                };
+                panel.push(PanelLine::dim(format!(
+                    "{prompt}{count_tag} (↑/↓, Space, A all, Enter, Esc)"
+                )));
+
+                let decorated: Vec<String> = labels
+                    .iter()
+                    .enumerate()
+                    .map(|(i, label)| {
+                        let mark = if checked[i] { "[x]" } else { "[ ]" };
+                        format!("{mark} {label}")
+                    })
+                    .collect();
+
+                let max_cols = console_width().unwrap_or(118);
+                let frame = render_split_frame_with_badge(
+                    &self.subtitle,
+                    self.badge.as_deref(),
+                    &panel,
+                    true,
+                    max_cols,
+                );
+                let menu = render_footer_menu(&decorated, selected, true, max_cols);
+
+                let mut out = io::stdout();
+                if !self.initialized {
+                    let _ = write!(out, "\x1b]0;thoth — {}\x07\x1b[2J\x1b[3J", self.subtitle);
+                    self.initialized = true;
+                }
+                let _ = write!(out, "\x1b[H{frame}\x1b[K\n{menu}\x1b[J");
+                let _ = out.flush();
+
+                let key = read_nav_key()?;
+                match apply_multi_select_key(&mut selected, &mut checked, key) {
+                    MultiSelectStep::Continue => {}
+                    MultiSelectStep::Submit(indices) => return Ok(Some(indices)),
+                    MultiSelectStep::Cancel => return Ok(None),
+                }
+            }
+        }
+
+        // Fallback for non-Windows or redirected stdin.
+        let panel = build_panel(selected, &checked);
+        self.render_panel(&panel);
+        let picked = dialoguer::MultiSelect::new()
+            .with_prompt(prompt)
+            .items(labels)
+            .interact_opt()?;
+        Ok(picked)
     }
 
     pub fn confirm_cancellable(
@@ -635,6 +718,58 @@ fn render_footer_menu(
         }
     }
     out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MultiSelectStep {
+    Continue,
+    Submit(Vec<usize>),
+    Cancel,
+}
+
+fn apply_multi_select_key(
+    selected: &mut usize,
+    checked: &mut [bool],
+    key: NavKey,
+) -> MultiSelectStep {
+    let total = checked.len();
+    if total == 0 {
+        return MultiSelectStep::Cancel;
+    }
+    match key {
+        NavKey::Up => {
+            *selected = step_selection(*selected, total, -1);
+            MultiSelectStep::Continue
+        }
+        NavKey::Down => {
+            *selected = step_selection(*selected, total, 1);
+            MultiSelectStep::Continue
+        }
+        NavKey::Space => {
+            checked[*selected] = !checked[*selected];
+            MultiSelectStep::Continue
+        }
+        NavKey::ToggleAll => {
+            let all_checked = checked.iter().all(|&c| c);
+            for slot in checked.iter_mut() {
+                *slot = !all_checked;
+            }
+            MultiSelectStep::Continue
+        }
+        NavKey::Enter => {
+            let indices: Vec<usize> = checked
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &on)| on.then_some(idx))
+                .collect();
+            if indices.is_empty() {
+                MultiSelectStep::Submit(vec![*selected])
+            } else {
+                MultiSelectStep::Submit(indices)
+            }
+        }
+        NavKey::Escape | NavKey::Interrupt => MultiSelectStep::Cancel,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -875,8 +1010,10 @@ unsafe fn try_read_single_nav_event(handle: isize) -> Result<Option<NavKey>> {
     const KEY_EVENT: u16 = 0x0001;
     const VK_RETURN: u16 = 0x0D;
     const VK_ESCAPE: u16 = 0x1B;
+    const VK_SPACE: u16 = 0x20;
     const VK_UP: u16 = 0x26;
     const VK_DOWN: u16 = 0x28;
+    const VK_A: u16 = 0x41;
     const VK_C: u16 = 0x43;
     const VK_J: u16 = 0x4A;
     const VK_K: u16 = 0x4B;
@@ -900,6 +1037,8 @@ unsafe fn try_read_single_nav_event(handle: isize) -> Result<Option<NavKey>> {
     match vk {
         VK_UP | VK_K | VK_W => Ok(Some(NavKey::Up)),
         VK_DOWN | VK_J | VK_S => Ok(Some(NavKey::Down)),
+        VK_SPACE => Ok(Some(NavKey::Space)),
+        VK_A => Ok(Some(NavKey::ToggleAll)),
         VK_RETURN => Ok(Some(NavKey::Enter)),
         VK_ESCAPE => Ok(Some(NavKey::Escape)),
         _ => Ok(None),
@@ -1168,5 +1307,28 @@ mod tests {
         assert_eq!(default_submit, InputStep::Submit("def".to_string()));
         assert_eq!(empty_rejected, InputStep::EmptyNotAllowed);
         assert_eq!(cancelled, InputStep::Cancel);
+    }
+
+    #[test]
+    fn handles_multi_select_single_multiple_toggle_all_and_escape() {
+        let mut selected = 1usize;
+        let mut checked = vec![false, false, false];
+
+        let single_enter = apply_multi_select_key(&mut selected, &mut checked, NavKey::Enter);
+        let _ = apply_multi_select_key(&mut selected, &mut checked, NavKey::Space);
+        let _ = apply_multi_select_key(&mut selected, &mut checked, NavKey::Down);
+        let _ = apply_multi_select_key(&mut selected, &mut checked, NavKey::Space);
+        let multi_enter = apply_multi_select_key(&mut selected, &mut checked, NavKey::Enter);
+        let _ = apply_multi_select_key(&mut selected, &mut checked, NavKey::ToggleAll);
+        let all_enter = apply_multi_select_key(&mut selected, &mut checked, NavKey::Enter);
+        let _ = apply_multi_select_key(&mut selected, &mut checked, NavKey::ToggleAll);
+        let cleared_count = checked.iter().filter(|&&c| c).count();
+        let cancelled = apply_multi_select_key(&mut selected, &mut checked, NavKey::Escape);
+
+        assert_eq!(single_enter, MultiSelectStep::Submit(vec![1]));
+        assert_eq!(multi_enter, MultiSelectStep::Submit(vec![1, 2]));
+        assert_eq!(all_enter, MultiSelectStep::Submit(vec![0, 1, 2]));
+        assert_eq!(cleared_count, 0);
+        assert_eq!(cancelled, MultiSelectStep::Cancel);
     }
 }

@@ -13,8 +13,8 @@ use crate::llm::openai_compat::OpenAiCompatClient;
 use crate::setup::write_windows_user_env;
 use crate::setup::{
     DIARIZATION_BIN_NAME, download_file_with_progress, ensure_diarization_tools,
-    ensure_ffmpeg_binary, ensure_installed_in_user_path, ensure_ollama_binary,
-    ensure_whisper_binary, find_on_path, paths_equal,
+    ensure_ffmpeg_binary, ensure_installed_in_user_path, ensure_installed_with_options,
+    ensure_ollama_binary, ensure_whisper_binary, find_on_path, paths_equal,
 };
 use crate::ui::{PanelLine, PinnedScreen, SelectOption, StepItem, StepState};
 
@@ -349,28 +349,35 @@ pub fn run_setup_wizard(
             SelectOption::new("Custom install (choose every option)", custom_preview),
         ];
 
-        let mode = if let Some(s) = screen.as_deref_mut() {
-            let Some(pick) =
-                s.select_with_preview_cancellable("Choose installation mode", &options, 0)?
-            else {
-                return Ok(None);
+        loop {
+            let mode = if let Some(s) = screen.as_deref_mut() {
+                let Some(pick) =
+                    s.select_with_preview_cancellable("Choose installation mode", &options, 0)?
+                else {
+                    return Ok(None);
+                };
+                pick
+            } else {
+                let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+                let Some(pick) = Select::new()
+                    .with_prompt("Installation mode")
+                    .items(&labels)
+                    .default(0)
+                    .interact_opt()?
+                else {
+                    return Ok(None);
+                };
+                pick
             };
-            pick
-        } else {
-            let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
-            let Some(pick) = Select::new()
-                .with_prompt("Installation mode")
-                .items(&labels)
-                .default(0)
-                .interact_opt()?
-            else {
-                return Ok(None);
-            };
-            pick
-        };
 
-        if mode == 0 {
-            return run_express_setup(&base, gpu.as_ref(), screen);
+            let result = if mode == 0 {
+                run_express_setup(&base, gpu.as_ref(), screen.as_deref_mut())?
+            } else {
+                run_custom_setup(&base, gpu.as_ref(), screen.as_deref_mut())?
+            };
+            if result.is_some() {
+                return Ok(result);
+            }
         }
     }
 
@@ -482,25 +489,87 @@ fn run_express_setup(
     gpu: Option<&GpuInfo>,
     mut screen: Option<&mut PinnedScreen>,
 ) -> Result<Option<Config>> {
-    let tools_root = Config::default_tools_root();
-    let models_dir = tools_root.join("models");
+    let default_tools = Config::default_tools_root();
+    let default_tools_str = default_tools.to_string_lossy().to_string();
+    let flavor = if gpu.is_some() { "CUDA GPU" } else { "CPU" };
     let whisper_filename = recommended_whisper_model(gpu);
+    let ollama_model = recommended_ollama_model(gpu).to_string();
+
+    let dir_panel = vec![
+        PanelLine::gold("Express Setup — Folders & PATH"),
+        PanelLine::dim(gpu_summary_line(gpu)),
+        PanelLine::empty(),
+        PanelLine::normal("Choose where tools, models, and your Obsidian vault live."),
+        PanelLine::dim("All models (Whisper, VAD, ONNX Diarization, Ollama) install"),
+        PanelLine::dim("automatically with zero extra questions."),
+        PanelLine::empty(),
+        PanelLine::dim("Press Enter to keep defaults, or Esc to go back."),
+    ];
+
+    let Some(tools_str) = prompt_text(
+        &mut screen,
+        &dir_panel,
+        "Install folder for tools & models",
+        Some(&default_tools_str),
+        true,
+    )?
+    else {
+        return Ok(None);
+    };
+    let trimmed_tools = tools_str.trim();
+    let tools_root = if trimmed_tools.is_empty() {
+        default_tools.clone()
+    } else {
+        PathBuf::from(trimmed_tools)
+    };
+
+    let default_vault_str = base.vault_dir.to_string_lossy().to_string();
+    let Some(vault_str) = prompt_text(
+        &mut screen,
+        &dir_panel,
+        "Obsidian vault folder",
+        Some(&default_vault_str),
+        false,
+    )?
+    else {
+        return Ok(None);
+    };
+    let vault_dir = PathBuf::from(vault_str.trim());
+
+    let Some(add_to_path) = prompt_confirm(
+        &mut screen,
+        &dir_panel,
+        "Add thoth to Windows User PATH (run `thoth` from any terminal)?",
+        true,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    let effective_base = Config::defaults_for_tools_root(&tools_root);
+    let models_dir = tools_root.join("models");
     let whisper_model = models_dir.join(whisper_filename);
     let vad_path = models_dir.join(DEFAULT_WHISPER_VAD_MODEL);
-    let ollama_model = recommended_ollama_model(gpu).to_string();
-    let flavor = if gpu.is_some() { "CUDA GPU" } else { "CPU" };
 
     let plan_panel = vec![
         PanelLine::bold("Express installation plan"),
         PanelLine::empty(),
         PanelLine::normal(format!("Install : {}", tools_root.display())),
-        PanelLine::normal(format!("Vault   : {}", base.vault_dir.display())),
+        PanelLine::normal(format!("Vault   : {}", vault_dir.display())),
+        PanelLine::normal(format!(
+            "PATH    : {}",
+            if add_to_path {
+                "Windows User PATH + Start Menu"
+            } else {
+                "Start Menu shortcut only (no PATH)"
+            }
+        )),
         PanelLine::normal(format!("Whisper : {flavor} + {whisper_filename}")),
         PanelLine::normal("VAD     : Silero v6.2.0"),
         PanelLine::normal("Diarize : ONNX (PyAnnote 3.0 + WeSpeaker)"),
         PanelLine::normal(format!("LLM     : Ollama + {ollama_model}")),
         PanelLine::empty(),
-        PanelLine::dim("Downloads ~7–10 GB total on first run."),
+        PanelLine::dim("Downloads ~9–10 GB total on first run (100% offline)."),
     ];
     if prompt_confirm(
         &mut screen,
@@ -512,8 +581,18 @@ fn run_express_setup(
         return Ok(None);
     }
 
+    #[cfg(windows)]
+    if !paths_equal(&tools_root, &Config::default_local_tools_root()) {
+        let _ = write_windows_user_env("THOTH_HOME", &tools_root.to_string_lossy());
+    }
+
+    let path_step_label = if add_to_path {
+        "Install thoth.exe, Start Menu & User PATH"
+    } else {
+        "Install thoth.exe & Start Menu shortcut"
+    };
     let mut steps = vec![
-        StepItem::pending("Install thoth.exe & Windows User PATH"),
+        StepItem::pending(path_step_label),
         StepItem::pending(format!("Install whisper.cpp ({flavor})")),
         StepItem::pending("Install FFmpeg (audio archiving)"),
         StepItem::pending(format!("Download {whisper_filename} & VAD")),
@@ -530,17 +609,17 @@ fn run_express_setup(
 
     steps[0].state = StepState::Active;
     render(&steps);
-    ensure_installed_in_user_path(&tools_root, true)?;
+    ensure_installed_with_options(&tools_root, true, add_to_path)?;
     steps[0].state = StepState::Done;
 
     steps[1].state = StepState::Active;
     render(&steps);
-    let whisper_bin = ensure_whisper_binary(&base.whisper_bin, gpu.is_some(), true)?;
+    let whisper_bin = ensure_whisper_binary(&effective_base.whisper_bin, gpu.is_some(), true)?;
     steps[1].state = StepState::Done;
 
     steps[2].state = StepState::Active;
     render(&steps);
-    let ffmpeg_bin = ensure_ffmpeg_binary(&base.ffmpeg_bin, true)?;
+    let ffmpeg_bin = ensure_ffmpeg_binary(&effective_base.ffmpeg_bin, true)?;
     steps[2].state = StepState::Done;
 
     steps[3].state = StepState::Active;
@@ -558,15 +637,15 @@ fn run_express_setup(
     steps[4].state = StepState::Active;
     render(&steps);
     let (diarization_bin, diarization_seg_model, diarization_emb_model) = ensure_diarization_tools(
-        &base.diarization_bin,
-        &base.diarization_seg_model,
-        &base.diarization_emb_model,
+        &effective_base.diarization_bin,
+        &effective_base.diarization_seg_model,
+        &effective_base.diarization_emb_model,
     )?;
     steps[4].state = StepState::Done;
 
     steps[5].state = StepState::Active;
     render(&steps);
-    let ollama_bin = ensure_ollama_binary(&base.ollama_bin, true)?;
+    let ollama_bin = ensure_ollama_binary(&effective_base.ollama_bin, true)?;
     steps[5].state = StepState::Done;
 
     steps[6].state = StepState::Active;
@@ -582,7 +661,7 @@ fn run_express_setup(
 
     Ok(Some(Config {
         config_version: CURRENT_CONFIG_VERSION,
-        vault_dir: base.vault_dir.clone(),
+        vault_dir,
         whisper_bin,
         whisper_model,
         whisper_vad_model: Some(vad_path),

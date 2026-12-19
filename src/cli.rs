@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
     version,
     about = "Record calls locally, transcribe with Whisper, and synthesize Obsidian Markdown via Ollama",
     long_about = None,
-    after_help = "Examples:\n  thoth ui                     Open the interactive Control Center (record, process, status, config)\n  thoth start                  Start a background recording (mic + system audio)\n  thoth start api-alignment    Start a named recording\n  thoth status                 Show active recording and pending queue\n  thoth stop                   Stop the active recording cleanly\n  thoth process                Transcribe and summarize all pending recordings\n  thoth process --last         Process only the most recent recording\n  thoth process --last 2       Process the 2 most recent recordings\n  thoth config                 Re-run interactive setup (vault, models, language)\n  thoth update                 Check GitHub Releases and update thoth in place\n  thoth uninstall              Interactive uninstaller (tools, config, PATH, and optional vault)"
+    after_help = "Examples:\n  thoth ui                     Open the interactive Control Center (record, process, status, config)\n  thoth start                  Start a background recording (mic + system audio)\n  thoth start api-alignment    Start a named recording\n  thoth status                 Show active recording and pending queue\n  thoth stop                   Stop the active recording cleanly\n  thoth process                Transcribe and summarize all pending recordings\n  thoth process --last         Process only the most recent recording\n  thoth process --last 2       Process the 2 most recent recordings\n  thoth reprocess              Re-summarize existing notes (or --full to re-run Whisper & Diarize)\n  thoth config                 Re-run interactive setup (vault, models, language)\n  thoth update                 Check GitHub Releases and update thoth in place\n  thoth uninstall              Interactive uninstaller (tools, config, PATH, and optional vault)"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -58,6 +58,21 @@ pub enum Command {
         /// Skip interactive audio prompt and delete raw audio after processing
         #[arg(long, conflicts_with = "keep_audio")]
         delete_audio: bool,
+    },
+
+    /// Re-summarize existing vault notes or reprocess from archived .ogg audio
+    Reprocess {
+        /// Re-run Whisper + ONNX Diarization + LLM from archived .audio/*.ogg files
+        #[arg(long)]
+        full: bool,
+
+        /// Reprocess all matching notes without prompting
+        #[arg(long, conflicts_with = "last")]
+        all: bool,
+
+        /// Reprocess only the last N notes (defaults to 1 when passed without a number)
+        #[arg(long, num_args = 0..=1, default_missing_value = "1", value_name = "COUNT")]
+        last: Option<usize>,
     },
 
     #[command(name = "_record-daemon", hide = true)]
@@ -144,6 +159,40 @@ mod tests {
                 last: Some(1),
                 keep_audio: false,
                 delete_audio: false,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_reprocess_subcommand_flags() {
+        let interactive = Cli::try_parse_from(["thoth", "reprocess"]).expect("should parse");
+        let full_all =
+            Cli::try_parse_from(["thoth", "reprocess", "--full", "--all"]).expect("should parse");
+        let last_two =
+            Cli::try_parse_from(["thoth", "reprocess", "--last", "2"]).expect("should parse");
+
+        assert_eq!(
+            interactive.command,
+            Some(Command::Reprocess {
+                full: false,
+                all: false,
+                last: None,
+            })
+        );
+        assert_eq!(
+            full_all.command,
+            Some(Command::Reprocess {
+                full: true,
+                all: true,
+                last: None,
+            })
+        );
+        assert_eq!(
+            last_two.command,
+            Some(Command::Reprocess {
+                full: false,
+                all: false,
+                last: Some(2),
             })
         );
     }
