@@ -62,10 +62,10 @@ pub fn run_dashboard(initial_cfg: Config, own_console: bool) -> Result<Dashboard
             4 => {
                 screen.set_subtitle("Interactive Uninstaller");
                 let uninstall_outcome = uninstall::run_uninstall(&mut screen)?;
-                let config_still_exists = Config::default_config_path()
-                    .map(|p| p.exists())
-                    .unwrap_or(true);
-                if !uninstall_outcome.deferred_cleanup_paths.is_empty() || !config_still_exists {
+                if uninstall_outcome.completed {
+                    if own_console {
+                        std::thread::sleep(std::time::Duration::from_millis(1800));
+                    }
                     return Ok(DashboardOutcome {
                         deferred_cleanup_paths: uninstall_outcome.deferred_cleanup_paths,
                     });
