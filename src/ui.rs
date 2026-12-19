@@ -224,6 +224,13 @@ impl Drop for CursorGuard {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectOutcome {
+    Selected(usize),
+    Cancelled,
+    Reload(usize),
+}
+
 #[derive(Debug, Clone)]
 pub struct PinnedScreen {
     subtitle: String,
@@ -333,10 +340,36 @@ impl PinnedScreen {
         labels: &[String],
         default_idx: usize,
         refresh_ms: Option<u32>,
-        mut build_panel: F,
+        build_panel: F,
     ) -> Result<Option<usize>>
     where
         F: FnMut(usize) -> Vec<PanelLine>,
+    {
+        match self.select_with_live_panel_watch(
+            prompt,
+            labels,
+            default_idx,
+            refresh_ms,
+            || false,
+            build_panel,
+        )? {
+            SelectOutcome::Selected(idx) => Ok(Some(idx)),
+            SelectOutcome::Cancelled | SelectOutcome::Reload(_) => Ok(None),
+        }
+    }
+
+    pub fn select_with_live_panel_watch<F, W>(
+        &mut self,
+        prompt: &str,
+        labels: &[String],
+        default_idx: usize,
+        refresh_ms: Option<u32>,
+        mut should_reload: W,
+        mut build_panel: F,
+    ) -> Result<SelectOutcome>
+    where
+        F: FnMut(usize) -> Vec<PanelLine>,
+        W: FnMut() -> bool,
     {
         if labels.is_empty() {
             bail!("select_with_live_panel called with no options");
@@ -347,6 +380,10 @@ impl PinnedScreen {
         if self.ansi_enabled && has_interactive_console_input() {
             let _cursor = CursorGuard::hide(true);
             loop {
+                if should_reload() {
+                    return Ok(SelectOutcome::Reload(selected));
+                }
+
                 let mut panel = build_panel(selected);
                 if panel.len() < 18 {
                     panel.push(PanelLine::empty());
@@ -391,10 +428,10 @@ impl PinnedScreen {
                         selected = step_selection(selected, labels.len(), 1);
                     }
                     Some(NavKey::Enter) => {
-                        return Ok(Some(selected));
+                        return Ok(SelectOutcome::Selected(selected));
                     }
                     Some(NavKey::Escape) => {
-                        return Ok(None);
+                        return Ok(SelectOutcome::Cancelled);
                     }
                     Some(NavKey::Interrupt) => {
                         bail!("cancelled by user");
@@ -404,7 +441,7 @@ impl PinnedScreen {
         }
 
         #[cfg(not(windows))]
-        let _ = refresh_ms;
+        let _ = (refresh_ms, &mut should_reload);
 
         // Fallback for non-Windows or redirected stdin.
         let panel = build_panel(selected);
@@ -414,7 +451,7 @@ impl PinnedScreen {
             .items(labels)
             .default(selected)
             .interact()?;
-        Ok(Some(pick))
+        Ok(SelectOutcome::Selected(pick))
     }
 
     pub fn wait_enter_to_continue(&self, prompt: &str) {

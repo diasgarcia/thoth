@@ -16,7 +16,7 @@ use crate::commands::update::{
     current_version_tag, run_update_interactive, spawn_background_update_check,
 };
 use crate::config::{Config, LlmProvider, run_setup_wizard};
-use crate::ui::{PanelLine, PinnedScreen, SelectOption, StepItem, StepState};
+use crate::ui::{PanelLine, PinnedScreen, SelectOption, SelectOutcome, StepItem, StepState};
 use crate::vault::index::VaultIndex;
 use crate::vault::markdown::format_duration;
 use crate::vault::{ActiveRecording, QueuedSession, ensure_vault_layout, list_pending_sessions};
@@ -41,40 +41,66 @@ pub fn run_dashboard(initial_cfg: Config, own_console: bool) -> Result<Dashboard
     let mut cfg = initial_cfg;
     let mut screen = PinnedScreen::new("Control Center", own_console);
     let update_slot = spawn_background_update_check();
-    let mut last_idx = 0usize;
+    let mut last_action: Option<MainMenuAction> = None;
 
     loop {
         screen.set_subtitle("Control Center");
         let snap = inspect_status(&cfg)?;
         let is_recording = snap.active.is_some();
 
-        let available_update = update_slot.lock().ok().and_then(|g| g.clone());
+        let update_state = update_slot.lock().map(|g| g.clone()).unwrap_or_default();
+        let available_update = update_state.available.clone();
+        let check_finished = update_state.finished;
         let badge = available_update
             .as_ref()
             .map(|latest| format!("↑ Update available: {} → {latest}", current_version_tag()));
         screen.set_badge(badge);
 
         let (labels, actions) = main_menu_entries(&snap, available_update.as_deref());
-        let refresh = if is_recording { Some(500) } else { None };
-        let selection = screen.select_with_live_panel(
+        let default_idx = last_action
+            .and_then(|act| actions.iter().position(|a| *a == act))
+            .unwrap_or(0);
+        let refresh = if is_recording {
+            Some(500)
+        } else if !check_finished {
+            Some(200)
+        } else {
+            None
+        };
+        let outcome = screen.select_with_live_panel_watch(
             "Main menu",
             &labels,
-            last_idx.min(labels.len() - 1),
+            default_idx,
             refresh,
+            || {
+                update_slot
+                    .lock()
+                    .map(|g| g.finished != check_finished || g.available != available_update)
+                    .unwrap_or(false)
+            },
             |hovered| {
-                let latest_now = update_slot.lock().ok().and_then(|g| g.clone());
+                let latest_now = update_slot.lock().ok().and_then(|g| g.available.clone());
                 build_main_menu_preview(&cfg, &snap, actions[hovered], latest_now.as_deref())
             },
         )?;
 
-        let Some(choice) = selection else {
-            return Ok(DashboardOutcome::default());
+        let choice = match outcome {
+            SelectOutcome::Selected(idx) => idx,
+            SelectOutcome::Cancelled => return Ok(DashboardOutcome::default()),
+            SelectOutcome::Reload(hovered) => {
+                last_action = Some(actions[hovered]);
+                continue;
+            }
         };
-        last_idx = choice;
+        last_action = Some(actions[choice]);
 
         let step_result = match actions[choice] {
             MainMenuAction::Update => {
                 let outcome = run_update_interactive(&mut screen)?;
+                if let Ok(mut guard) = update_slot.lock() {
+                    guard.available = outcome.available_update.clone();
+                    guard.finished = true;
+                }
                 if outcome.updated_to.is_some() {
                     if own_console {
                         std::thread::sleep(std::time::Duration::from_millis(2000));
