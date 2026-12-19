@@ -2,6 +2,7 @@ pub mod dashboard;
 pub mod process;
 pub mod record;
 pub mod uninstall;
+pub mod update;
 
 use std::path::{Path, PathBuf};
 
@@ -35,6 +36,13 @@ pub fn run(cli: Cli, own_console: bool) -> Result<RunOutcome> {
             Ok(RunOutcome {
                 pause_on_exit: own_console,
                 deferred_cleanup_paths: Vec::new(),
+            })
+        }
+        Some(Command::Update { check }) => {
+            let outcome = update::run_update_cli(check)?;
+            Ok(RunOutcome {
+                pause_on_exit: own_console,
+                deferred_cleanup_paths: outcome.deferred_cleanup_paths,
             })
         }
         Some(Command::Uninstall) => {
