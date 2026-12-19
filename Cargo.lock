@@ -1071,7 +1071,7 @@ dependencies = [
 
 [[package]]
 name = "thoth"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "bzip2-rs",
