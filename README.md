@@ -12,7 +12,7 @@
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-8957e5?style=flat-square&labelColor=242428" alt="license MIT" /></a>
     <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-2024-ce422b?style=flat-square&labelColor=242428" alt="rust 2024" /></a>
-    <a href="#prerequisites"><img src="https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square&labelColor=242428" alt="platform Windows" /></a>
+    <a href="#quick-start"><img src="https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square&labelColor=242428" alt="platform Windows" /></a>
     <a href="#vault-layout"><img src="https://img.shields.io/badge/obsidian-local--first-3fb950?style=flat-square&labelColor=242428" alt="obsidian local-first" /></a>
   </p>
 
@@ -22,8 +22,8 @@
   </p>
 
   <p>
+    <a href="#quick-start">Quick Start</a> ·
     <a href="#commands">Commands</a> ·
-    <a href="#prerequisites">Prerequisites</a> ·
     <a href="#vault-layout">Vault Layout</a> ·
     <a href="#development">Development</a>
   </p>
@@ -56,14 +56,15 @@ thoth config                  Interactive setup (vault, LLM, Whisper & VAD auto-
 thoth --help                  Show full CLI help
 ```
 
-## Prerequisites
+## Quick Start
 
-- **Windows 10/11** (WASAPI microphone + loopback capture)
-- **`whisper-cli.exe`** (`whisper.cpp`, CUDA recommended on NVIDIA GPUs)
-- **`ffmpeg.exe`** (for `.ogg` Opus audio archiving)
-- **`ollama.exe`** (only if using local Ollama models; not required for cloud APIs)
+1. Download `thoth-v0.1.1-windows-x86_64.zip` from [GitHub Releases](https://github.com/diasgarcia/thoth/releases/latest) and extract it anywhere (e.g. `C:\tools\thoth`).
+2. Run `.\thoth.exe config` (or any command on first run). The interactive wizard handles everything automatically:
+   - Offers to add `thoth.exe`'s folder to your **Windows User PATH** (so you can run `thoth` from any terminal).
+   - Detects your NVIDIA GPU and downloads **`whisper-cli.exe`** (CUDA or CPU build), **`ffmpeg.exe`**, **Whisper GGML models**, **Silero VAD**, and (if you choose local offline summaries) portable **`ollama.exe`** + your chosen LLM model.
+3. Start recording: `thoth start` → `thoth stop` → `thoth process`.
 
-Whisper GGML models (`ggml-large-v3.bin`, `ggml-large-v3-q5_0.bin`, `ggml-large-v3-turbo-q5_0.bin`), Silero VAD (`ggml-silero-v6.2.0.bin`), and Ollama models can be selected and downloaded automatically during `thoth config`.
+> Set `THOTH_HOME` before running `thoth config` if you want downloaded tools and models stored on another drive (default: `%LOCALAPPDATA%\thoth`).
 
 ## Vault Layout
 
