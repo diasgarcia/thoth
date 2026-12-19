@@ -12,6 +12,9 @@ use crate::commands::process::{
 };
 use crate::commands::record::{StatusSnapshot, inspect_status, start_recording, stop_recording};
 use crate::commands::uninstall::{self, format_bytes};
+use crate::commands::update::{
+    current_version_tag, run_update_interactive, spawn_background_update_check,
+};
 use crate::config::{Config, LlmProvider, run_setup_wizard};
 use crate::ui::{PanelLine, PinnedScreen, SelectOption, StepItem, StepState};
 use crate::vault::index::VaultIndex;
@@ -23,9 +26,21 @@ pub struct DashboardOutcome {
     pub deferred_cleanup_paths: Vec<PathBuf>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MainMenuAction {
+    Update,
+    RecordOrMonitor,
+    ProcessQueue,
+    Status,
+    Config,
+    Uninstall,
+    Exit,
+}
+
 pub fn run_dashboard(initial_cfg: Config, own_console: bool) -> Result<DashboardOutcome> {
     let mut cfg = initial_cfg;
     let mut screen = PinnedScreen::new("Control Center", own_console);
+    let update_slot = spawn_background_update_check();
     let mut last_idx = 0usize;
 
     loop {
@@ -33,14 +48,23 @@ pub fn run_dashboard(initial_cfg: Config, own_console: bool) -> Result<Dashboard
         let snap = inspect_status(&cfg)?;
         let is_recording = snap.active.is_some();
 
-        let labels = main_menu_labels(&snap);
+        let available_update = update_slot.lock().ok().and_then(|g| g.clone());
+        let badge = available_update
+            .as_ref()
+            .map(|latest| format!("↑ Update available: {} → {latest}", current_version_tag()));
+        screen.set_badge(badge);
+
+        let (labels, actions) = main_menu_entries(&snap, available_update.as_deref());
         let refresh = if is_recording { Some(500) } else { None };
         let selection = screen.select_with_live_panel(
             "Main menu",
             &labels,
             last_idx.min(labels.len() - 1),
             refresh,
-            |hovered| build_main_menu_preview(&cfg, &snap, hovered),
+            |hovered| {
+                let latest_now = update_slot.lock().ok().and_then(|g| g.clone());
+                build_main_menu_preview(&cfg, &snap, actions[hovered], latest_now.as_deref())
+            },
         )?;
 
         let Some(choice) = selection else {
@@ -48,19 +72,32 @@ pub fn run_dashboard(initial_cfg: Config, own_console: bool) -> Result<Dashboard
         };
         last_idx = choice;
 
-        let step_result = match choice {
-            0 => {
+        let step_result = match actions[choice] {
+            MainMenuAction::Update => {
+                let outcome = run_update_interactive(&mut screen)?;
+                if outcome.updated_to.is_some() {
+                    if own_console {
+                        std::thread::sleep(std::time::Duration::from_millis(2000));
+                    }
+                    return Ok(DashboardOutcome {
+                        deferred_cleanup_paths: outcome.deferred_cleanup_paths,
+                    });
+                }
+                Ok(())
+            }
+            MainMenuAction::RecordOrMonitor => {
                 if let Some(active) = snap.active {
                     run_live_recording_screen(&cfg, &mut screen, active)
                 } else {
                     handle_start_recording(&cfg, &mut screen)
                 }
             }
-            1 => handle_process_queue(&cfg, &mut screen),
-            2 => handle_status_screen(&cfg, &mut screen),
-            3 => handle_config_screen(&mut cfg, &mut screen),
-            4 => {
+            MainMenuAction::ProcessQueue => handle_process_queue(&cfg, &mut screen),
+            MainMenuAction::Status => handle_status_screen(&cfg, &mut screen),
+            MainMenuAction::Config => handle_config_screen(&mut cfg, &mut screen),
+            MainMenuAction::Uninstall => {
                 screen.set_subtitle("Interactive Uninstaller");
+                screen.set_badge(None);
                 let uninstall_outcome = uninstall::run_uninstall(&mut screen)?;
                 if uninstall_outcome.completed {
                     if own_console {
@@ -73,7 +110,7 @@ pub fn run_dashboard(initial_cfg: Config, own_console: bool) -> Result<Dashboard
                 screen.wait_enter_to_continue("Press Enter to return to menu...");
                 Ok(())
             }
-            _ => return Ok(DashboardOutcome::default()),
+            MainMenuAction::Exit => return Ok(DashboardOutcome::default()),
         };
 
         if let Err(err) = step_result {
@@ -90,32 +127,88 @@ pub fn run_dashboard(initial_cfg: Config, own_console: bool) -> Result<Dashboard
     }
 }
 
-fn main_menu_labels(snap: &StatusSnapshot) -> Vec<String> {
+fn main_menu_entries(
+    snap: &StatusSnapshot,
+    available_update: Option<&str>,
+) -> (Vec<String>, Vec<MainMenuAction>) {
+    let mut labels = Vec::new();
+    let mut actions = Vec::new();
+
+    if let Some(latest) = available_update {
+        labels.push(format!(
+            "↑ Update thoth ({} → {latest})",
+            current_version_tag()
+        ));
+        actions.push(MainMenuAction::Update);
+    }
+
     let first = if snap.active.is_some() {
         "● Active recording — Live monitor & Stop".to_string()
     } else {
         "Start recording (mic + system audio)".to_string()
     };
+    labels.push(first);
+    actions.push(MainMenuAction::RecordOrMonitor);
 
     let process_label = if snap.pending.is_empty() {
         "Process queue (empty)".to_string()
     } else {
         format!("Process queue ({} pending)", snap.pending.len())
     };
+    labels.push(process_label);
+    actions.push(MainMenuAction::ProcessQueue);
 
-    vec![
-        first,
-        process_label,
-        "Status & overview".to_string(),
-        "Configuration (thoth config)".to_string(),
-        "Uninstall thoth".to_string(),
-        "Exit".to_string(),
-    ]
+    labels.push("Status & overview".to_string());
+    actions.push(MainMenuAction::Status);
+
+    labels.push("Configuration (thoth config)".to_string());
+    actions.push(MainMenuAction::Config);
+
+    if available_update.is_none() {
+        labels.push("Check for updates (thoth update)".to_string());
+        actions.push(MainMenuAction::Update);
+    }
+
+    labels.push("Uninstall thoth".to_string());
+    actions.push(MainMenuAction::Uninstall);
+
+    labels.push("Exit".to_string());
+    actions.push(MainMenuAction::Exit);
+
+    (labels, actions)
 }
 
-fn build_main_menu_preview(cfg: &Config, snap: &StatusSnapshot, hovered: usize) -> Vec<PanelLine> {
-    match hovered {
-        0 => {
+fn build_main_menu_preview(
+    cfg: &Config,
+    snap: &StatusSnapshot,
+    action: MainMenuAction,
+    available_update: Option<&str>,
+) -> Vec<PanelLine> {
+    match action {
+        MainMenuAction::Update => {
+            let cur = current_version_tag();
+            if let Some(latest) = available_update {
+                vec![
+                    PanelLine::green("Update available!"),
+                    PanelLine::empty(),
+                    PanelLine::normal(format!("Current : {cur}")),
+                    PanelLine::green(format!("Latest  : {latest}")),
+                    PanelLine::empty(),
+                    PanelLine::dim("Downloads the latest Windows release from GitHub"),
+                    PanelLine::dim("and replaces thoth.exe safely (keeps config & notes)."),
+                ]
+            } else {
+                vec![
+                    PanelLine::cyan("Check for updates"),
+                    PanelLine::empty(),
+                    PanelLine::normal(format!("Current : {cur}")),
+                    PanelLine::empty(),
+                    PanelLine::dim("Checks GitHub Releases for a newer version of thoth."),
+                    PanelLine::dim("Your config, models, and Obsidian notes stay intact."),
+                ]
+            }
+        }
+        MainMenuAction::RecordOrMonitor => {
             if let Some(ref active) = snap.active {
                 let elapsed = active_elapsed_secs(active);
                 let session = session_display_name(active);
@@ -145,7 +238,7 @@ fn build_main_menu_preview(cfg: &Config, snap: &StatusSnapshot, hovered: usize) 
                 ]
             }
         }
-        1 => {
+        MainMenuAction::ProcessQueue => {
             let mut lines = vec![
                 PanelLine::cyan(format!(
                     "Pending queue ({} recording(s))",
@@ -180,7 +273,7 @@ fn build_main_menu_preview(cfg: &Config, snap: &StatusSnapshot, hovered: usize) 
             }
             lines
         }
-        2 => {
+        MainMenuAction::Status => {
             let mut lines = vec![PanelLine::bold("Status & Overview"), PanelLine::empty()];
             if let Some(ref active) = snap.active {
                 let elapsed = active_elapsed_secs(active);
@@ -210,7 +303,7 @@ fn build_main_menu_preview(cfg: &Config, snap: &StatusSnapshot, hovered: usize) 
             )));
             lines
         }
-        3 => vec![
+        MainMenuAction::Config => vec![
             PanelLine::gold("Configuration Wizard"),
             PanelLine::empty(),
             PanelLine::normal(format!("Vault   : {}", cfg.vault_dir.display())),
@@ -227,7 +320,7 @@ fn build_main_menu_preview(cfg: &Config, snap: &StatusSnapshot, hovered: usize) 
             PanelLine::empty(),
             PanelLine::dim("Change vault, models, API provider, or language."),
         ],
-        4 => vec![
+        MainMenuAction::Uninstall => vec![
             PanelLine::red("Interactive Uninstaller"),
             PanelLine::empty(),
             PanelLine::dim("Remove tools, models, config, User PATH,"),
@@ -235,7 +328,7 @@ fn build_main_menu_preview(cfg: &Config, snap: &StatusSnapshot, hovered: usize) 
             PanelLine::empty(),
             PanelLine::green("Your Obsidian notes are kept safe by default."),
         ],
-        _ => vec![
+        MainMenuAction::Exit => vec![
             PanelLine::bold("Exit Control Center"),
             PanelLine::empty(),
             if snap.active.is_some() {

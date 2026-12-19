@@ -31,7 +31,11 @@ const WHISPER_RELEASES_API: &str =
     "https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=10";
 const OLLAMA_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/ollama/ollama/releases/latest";
-const FFMPEG_ESSENTIALS_URL: &str =
+const FFMPEG_GYAN_RELEASES_API: &str =
+    "https://api.github.com/repos/GyanD/codexffmpeg/releases/latest";
+const FFMPEG_BTBN_RELEASES_API: &str =
+    "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest";
+const FFMPEG_ESSENTIALS_FALLBACK_URL: &str =
     "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
 
 #[derive(Debug, Clone, Deserialize)]
@@ -100,6 +104,24 @@ pub fn select_ollama_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
     assets
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case("ollama-windows-amd64.zip"))
+}
+
+pub fn select_ffmpeg_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
+    assets
+        .iter()
+        .find(|a| {
+            let n = a.name.to_lowercase();
+            n.contains("essentials") && !n.contains("shared") && n.ends_with(".zip")
+        })
+        .or_else(|| {
+            assets.iter().find(|a| {
+                let n = a.name.to_lowercase();
+                n.contains("win64")
+                    && n.contains("gpl")
+                    && !n.contains("shared")
+                    && n.ends_with(".zip")
+            })
+        })
 }
 
 pub fn is_own_console_window() -> bool {
@@ -323,16 +345,51 @@ pub fn ensure_ffmpeg_binary(target_bin: &Path, auto_confirm: bool) -> Result<Pat
     fs::create_dir_all(&dest_dir)?;
 
     let zip_path = dest_dir.join(".ffmpeg-download.zip");
-    download_file_with_progress(
-        FFMPEG_ESSENTIALS_URL,
-        &zip_path,
-        "ffmpeg-release-essentials.zip",
-    )?;
+    download_ffmpeg_archive_with_fallback(&zip_path)?;
     let extract_res = extract_single_file_by_name(&zip_path, "ffmpeg.exe", target_bin);
     let _ = fs::remove_file(&zip_path);
     extract_res?;
 
     Ok(target_bin.to_path_buf())
+}
+
+fn download_ffmpeg_archive_with_fallback(zip_path: &Path) -> Result<()> {
+    let mut errors: Vec<String> = Vec::new();
+
+    for api_url in [FFMPEG_GYAN_RELEASES_API, FFMPEG_BTBN_RELEASES_API] {
+        match fetch_github_json::<GithubRelease>(api_url) {
+            Ok(release) => {
+                if let Some(asset) = select_ffmpeg_asset(&release.assets) {
+                    match download_file_with_progress(
+                        &asset.browser_download_url,
+                        zip_path,
+                        &asset.name,
+                    ) {
+                        Ok(()) => return Ok(()),
+                        Err(err) => errors.push(format!("{}: {err:#}", asset.name)),
+                    }
+                } else {
+                    errors.push(format!("no compatible Windows zip asset in {api_url}"));
+                }
+            }
+            Err(err) => errors.push(format!("{api_url}: {err:#}")),
+        }
+    }
+
+    match download_file_with_progress(
+        FFMPEG_ESSENTIALS_FALLBACK_URL,
+        zip_path,
+        "ffmpeg-release-essentials.zip",
+    ) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            errors.push(format!("gyan.dev: {err:#}"));
+            bail!(
+                "failed to download ffmpeg.exe from all mirrors:\n  - {}",
+                errors.join("\n  - ")
+            );
+        }
+    }
 }
 
 pub fn ensure_ollama_binary(target_bin: &Path, auto_confirm: bool) -> Result<PathBuf> {
@@ -498,6 +555,25 @@ pub fn read_windows_user_env(name: &str) -> Option<String> {
 }
 
 #[cfg(windows)]
+pub fn write_windows_user_env(name: &str, value: &str) -> Result<()> {
+    let status = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "[Environment]::SetEnvironmentVariable($env:THOTH_ENV_NAME, $env:THOTH_ENV_VALUE, 'User')",
+        ])
+        .env("THOTH_ENV_NAME", name)
+        .env("THOTH_ENV_VALUE", value)
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .with_context(|| format!("failed to set Windows User env var {name}"))?;
+    if !status.success() {
+        bail!("PowerShell exited with {status} while setting User env var {name}");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 pub fn remove_windows_user_env(name: &str) -> Result<bool> {
     if read_windows_user_env(name).is_none() {
         return Ok(false);
@@ -563,6 +639,15 @@ fn add_dir_to_windows_user_path(dir: &Path, existing_user_path: &str) -> Result<
 
 #[cfg(windows)]
 pub fn register_windows_uninstaller(tools_root: &Path, install_bin: &Path) -> Result<()> {
+    register_windows_uninstaller_with_version(tools_root, install_bin, env!("CARGO_PKG_VERSION"))
+}
+
+#[cfg(windows)]
+pub fn register_windows_uninstaller_with_version(
+    tools_root: &Path,
+    install_bin: &Path,
+    version: &str,
+) -> Result<()> {
     let script = format!(
         concat!(
             "$p = '{reg}'; ",
@@ -582,7 +667,7 @@ pub fn register_windows_uninstaller(tools_root: &Path, install_bin: &Path) -> Re
     let uninstall_cmd = format!("\"{}\" uninstall", install_bin.display());
     let status = Command::new("powershell")
         .args(["-NoProfile", "-Command", &script])
-        .env("THOTH_REG_VERSION", env!("CARGO_PKG_VERSION"))
+        .env("THOTH_REG_VERSION", version.trim_start_matches('v'))
         .env("THOTH_REG_ICON", install_bin.as_os_str())
         .env("THOTH_REG_LOC", tools_root.as_os_str())
         .env("THOTH_REG_UNINSTALL", &uninstall_cmd)
@@ -870,6 +955,42 @@ mod tests {
         assert_eq!(
             pick.map(|a| a.name.as_str()),
             Some("ollama-windows-amd64.zip")
+        );
+    }
+
+    #[test]
+    fn selects_static_windows_ffmpeg_asset_ignoring_shared_builds() {
+        let gyan_assets = vec![
+            ReleaseAsset {
+                name: "ffmpeg-9.1-full_build-shared.zip".to_string(),
+                browser_download_url: "https://example.com/shared.zip".to_string(),
+            },
+            ReleaseAsset {
+                name: "ffmpeg-9.1-essentials_build.zip".to_string(),
+                browser_download_url: "https://example.com/essentials.zip".to_string(),
+            },
+        ];
+        let btbn_assets = vec![
+            ReleaseAsset {
+                name: "ffmpeg-master-latest-win64-gpl-shared.zip".to_string(),
+                browser_download_url: "https://example.com/btbn-shared.zip".to_string(),
+            },
+            ReleaseAsset {
+                name: "ffmpeg-master-latest-win64-gpl.zip".to_string(),
+                browser_download_url: "https://example.com/btbn-static.zip".to_string(),
+            },
+        ];
+
+        let gyan_pick = select_ffmpeg_asset(&gyan_assets);
+        let btbn_pick = select_ffmpeg_asset(&btbn_assets);
+
+        assert_eq!(
+            gyan_pick.map(|a| a.name.as_str()),
+            Some("ffmpeg-9.1-essentials_build.zip")
+        );
+        assert_eq!(
+            btbn_pick.map(|a| a.name.as_str()),
+            Some("ffmpeg-master-latest-win64-gpl.zip")
         );
     }
 

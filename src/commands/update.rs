@@ -1,0 +1,453 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+
+use crate::config::Config;
+use crate::setup::{ReleaseAsset, download_file_with_progress, extract_single_file_by_name};
+use crate::ui::{PanelLine, PinnedScreen, SelectOption, StepItem, StepState};
+
+#[cfg(windows)]
+use crate::setup::register_windows_uninstaller_with_version;
+
+const THOTH_LATEST_RELEASE_API: &str =
+    "https://api.github.com/repos/diasgarcia/thoth/releases/latest";
+const UPDATE_CACHE_FILENAME: &str = "update-check.toml";
+const UPDATE_CHECK_TTL_SECS: i64 = 12 * 60 * 60;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ThothRelease {
+    pub tag_name: String,
+    #[serde(default)]
+    pub html_url: String,
+    #[serde(default)]
+    pub assets: Vec<ReleaseAsset>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateCheckCache {
+    pub checked_at_unix: i64,
+    pub latest_tag: String,
+}
+
+#[derive(Debug, Default)]
+pub struct UpdateOutcome {
+    pub updated_to: Option<String>,
+    pub deferred_cleanup_paths: Vec<PathBuf>,
+}
+
+pub fn current_version_tag() -> String {
+    format!("v{}", env!("CARGO_PKG_VERSION"))
+}
+
+pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    match (parse_semver(current), parse_semver(latest)) {
+        (Some(cur), Some(lat)) => lat > cur,
+        _ => false,
+    }
+}
+
+pub fn select_thoth_release_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
+    if cfg!(windows) {
+        assets.iter().find(|a| {
+            let n = a.name.to_lowercase();
+            n.starts_with("thoth-") && n.contains("windows") && n.ends_with(".zip")
+        })
+    } else if cfg!(target_os = "macos") {
+        assets.iter().find(|a| {
+            let n = a.name.to_lowercase();
+            n.starts_with("thoth-") && n.contains("macos") && n.ends_with(".tar.gz")
+        })
+    } else {
+        assets.iter().find(|a| {
+            let n = a.name.to_lowercase();
+            n.starts_with("thoth-") && n.contains("linux") && n.ends_with(".tar.gz")
+        })
+    }
+}
+
+pub fn cleanup_stale_old_binary() {
+    if let Ok(exe) = std::env::current_exe() {
+        let old = old_binary_path(&exe);
+        if old.is_file() {
+            let _ = fs::remove_file(old);
+        }
+    }
+}
+
+pub fn old_binary_path(exe: &Path) -> PathBuf {
+    let mut name = exe
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("thoth.exe"));
+    name.push(".old");
+    exe.with_file_name(name)
+}
+
+pub fn swap_binary(current_exe: &Path, new_exe: &Path) -> Result<Option<PathBuf>> {
+    #[cfg(windows)]
+    {
+        let backup = old_binary_path(current_exe);
+        if backup.exists() {
+            let _ = fs::remove_file(&backup);
+        }
+        fs::rename(current_exe, &backup).with_context(|| {
+            format!(
+                "failed to move current binary {} to {}",
+                current_exe.display(),
+                backup.display()
+            )
+        })?;
+        if let Err(err) = fs::rename(new_exe, current_exe) {
+            let _ = fs::rename(&backup, current_exe);
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to place new binary at {} (rolled back previous version)",
+                    current_exe.display()
+                )
+            });
+        }
+        Ok(Some(backup))
+    }
+
+    #[cfg(not(windows))]
+    {
+        fs::rename(new_exe, current_exe)
+            .with_context(|| format!("failed to replace binary at {}", current_exe.display()))?;
+        Ok(None)
+    }
+}
+
+pub fn spawn_background_update_check() -> Arc<Mutex<Option<String>>> {
+    let slot = Arc::new(Mutex::new(None));
+    let current = env!("CARGO_PKG_VERSION");
+    let now = Utc::now().timestamp();
+
+    if let Some(cache) = load_cache() {
+        if is_newer_version(current, &cache.latest_tag)
+            && let Ok(mut guard) = slot.lock()
+        {
+            *guard = Some(cache.latest_tag.clone());
+        }
+        if now - cache.checked_at_unix < UPDATE_CHECK_TTL_SECS {
+            return slot;
+        }
+    }
+
+    let bg_slot = Arc::clone(&slot);
+    thread::spawn(move || {
+        let Ok(release) = fetch_latest_release(Duration::from_secs(3)) else {
+            return;
+        };
+        let _ = save_cache(&UpdateCheckCache {
+            checked_at_unix: Utc::now().timestamp(),
+            latest_tag: release.tag_name.clone(),
+        });
+        if let Ok(mut guard) = bg_slot.lock() {
+            if is_newer_version(current, &release.tag_name) {
+                *guard = Some(release.tag_name);
+            } else {
+                *guard = None;
+            }
+        }
+    });
+
+    slot
+}
+
+pub fn run_update_cli(check_only: bool) -> Result<UpdateOutcome> {
+    let current = current_version_tag();
+    println!("Checking for updates (current: {current})...");
+
+    let release = fetch_latest_release(Duration::from_secs(15))?;
+    let _ = save_cache(&UpdateCheckCache {
+        checked_at_unix: Utc::now().timestamp(),
+        latest_tag: release.tag_name.clone(),
+    });
+
+    if !is_newer_version(&current, &release.tag_name) {
+        println!("thoth {current} is already up to date.");
+        return Ok(UpdateOutcome::default());
+    }
+
+    println!("Update available: {current} -> {}", release.tag_name);
+    if check_only {
+        println!("Run `thoth update` to install {}.", release.tag_name);
+        return Ok(UpdateOutcome::default());
+    }
+
+    let outcome = download_and_install_release(&release)?;
+    println!(
+        "\n✓ Updated thoth to {}! Your config, models, and Obsidian notes were kept intact.",
+        release.tag_name
+    );
+    Ok(outcome)
+}
+
+pub fn run_update_interactive(screen: &mut PinnedScreen) -> Result<UpdateOutcome> {
+    screen.set_subtitle("Software Update");
+    let current = current_version_tag();
+
+    screen.render_panel(&[
+        PanelLine::cyan("▶ Checking GitHub for the latest release..."),
+        PanelLine::empty(),
+        PanelLine::dim(format!("Current version: {current}")),
+    ]);
+
+    let release = fetch_latest_release(Duration::from_secs(15))?;
+    let _ = save_cache(&UpdateCheckCache {
+        checked_at_unix: Utc::now().timestamp(),
+        latest_tag: release.tag_name.clone(),
+    });
+
+    if !is_newer_version(&current, &release.tag_name) {
+        screen.set_badge(None);
+        screen.render_panel(&[
+            PanelLine::green(format!("✓ thoth {current} is up to date!")),
+            PanelLine::empty(),
+            PanelLine::dim(format!("Latest release on GitHub: {}", release.tag_name)),
+        ]);
+        screen.wait_enter_to_continue("Press Enter to return to menu...");
+        return Ok(UpdateOutcome::default());
+    }
+
+    let preview = vec![
+        PanelLine::gold(format!(
+            "Update available: {current} → {}",
+            release.tag_name
+        )),
+        PanelLine::empty(),
+        PanelLine::normal(format!("Current : {current}")),
+        PanelLine::green(format!("Latest  : {}", release.tag_name)),
+        PanelLine::empty(),
+        PanelLine::dim("Replaces only thoth.exe safely."),
+        PanelLine::dim("Your config, models, and Obsidian notes stay intact."),
+    ];
+    let confirm_options = [
+        SelectOption::new(format!("Install {} now", release.tag_name), preview.clone()),
+        SelectOption::new("← Back to main menu", preview),
+    ];
+
+    if screen.select_with_preview_cancellable("Update thoth", &confirm_options, 0)? != Some(0) {
+        return Ok(UpdateOutcome::default());
+    }
+
+    let mut steps = vec![
+        StepItem::pending(format!("Found latest release {}", release.tag_name)),
+        StepItem::pending("Download & extract new thoth.exe"),
+        StepItem::pending("Replace binary & update version metadata"),
+    ];
+    steps[0].state = StepState::Done;
+    steps[1].state = StepState::Active;
+    screen.render_steps("Updating thoth...", &steps);
+
+    let asset = select_thoth_release_asset(&release.assets).with_context(|| {
+        format!(
+            "no compatible binary archive in release {}",
+            release.tag_name
+        )
+    })?;
+    let current_exe = std::env::current_exe().context("failed to resolve current executable")?;
+    let exe_dir = current_exe
+        .parent()
+        .context("failed to resolve executable directory")?;
+    let zip_path = exe_dir.join(".thoth-update.zip");
+    let new_exe = exe_dir.join(".thoth-update.exe");
+
+    download_file_with_progress(&asset.browser_download_url, &zip_path, &asset.name)?;
+    let extract_res = extract_single_file_by_name(&zip_path, "thoth.exe", &new_exe);
+    let _ = fs::remove_file(&zip_path);
+    extract_res?;
+    steps[1].state = StepState::Done;
+
+    steps[2].state = StepState::Active;
+    screen.render_steps("Updating thoth...", &steps);
+    let backup = swap_binary(&current_exe, &new_exe)?;
+
+    #[cfg(windows)]
+    {
+        let tools_root = Config::default_tools_root();
+        let _ =
+            register_windows_uninstaller_with_version(&tools_root, &current_exe, &release.tag_name);
+    }
+
+    steps[2].state = StepState::Done;
+    screen.set_badge(None);
+    screen.render_panel(&[
+        PanelLine::green(format!("✓ Updated thoth to {}!", release.tag_name)),
+        PanelLine::empty(),
+        PanelLine::normal("Your config, models, and Obsidian notes were preserved."),
+        PanelLine::dim("Reopen thoth to start using the new version."),
+    ]);
+
+    Ok(UpdateOutcome {
+        updated_to: Some(release.tag_name),
+        deferred_cleanup_paths: backup.into_iter().collect(),
+    })
+}
+
+fn download_and_install_release(release: &ThothRelease) -> Result<UpdateOutcome> {
+    let asset = select_thoth_release_asset(&release.assets).with_context(|| {
+        format!(
+            "no compatible binary archive in release {}",
+            release.tag_name
+        )
+    })?;
+    let current_exe = std::env::current_exe().context("failed to resolve current executable")?;
+    let exe_dir = current_exe
+        .parent()
+        .context("failed to resolve executable directory")?;
+    let zip_path = exe_dir.join(".thoth-update.zip");
+    let new_exe = exe_dir.join(".thoth-update.exe");
+
+    download_file_with_progress(&asset.browser_download_url, &zip_path, &asset.name)?;
+    let extract_res = extract_single_file_by_name(&zip_path, "thoth.exe", &new_exe);
+    let _ = fs::remove_file(&zip_path);
+    extract_res?;
+
+    let backup = swap_binary(&current_exe, &new_exe)?;
+
+    #[cfg(windows)]
+    {
+        let tools_root = Config::default_tools_root();
+        let _ =
+            register_windows_uninstaller_with_version(&tools_root, &current_exe, &release.tag_name);
+    }
+
+    Ok(UpdateOutcome {
+        updated_to: Some(release.tag_name.clone()),
+        deferred_cleanup_paths: backup.into_iter().collect(),
+    })
+}
+
+fn fetch_latest_release(timeout: Duration) -> Result<ThothRelease> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(timeout)
+        .timeout_read(timeout)
+        .build();
+    let resp = agent
+        .get(THOTH_LATEST_RELEASE_API)
+        .set("User-Agent", "thoth-cli")
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .context("failed to query latest thoth release from GitHub")?;
+    resp.into_json()
+        .context("invalid JSON response from GitHub Releases API")
+}
+
+fn cache_path() -> Result<PathBuf> {
+    let cfg_path = Config::default_config_path()?;
+    let dir = cfg_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    Ok(dir.join(UPDATE_CACHE_FILENAME))
+}
+
+fn load_cache() -> Option<UpdateCheckCache> {
+    let path = cache_path().ok()?;
+    let content = fs::read_to_string(path).ok()?;
+    toml::from_str(&content).ok()
+}
+
+fn save_cache(cache: &UpdateCheckCache) -> Result<()> {
+    let path = cache_path()?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let body = toml::to_string_pretty(cache)?;
+    fs::write(path, body)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn parses_semver_tags_with_optional_v_prefix() {
+        let plain = parse_semver("0.2.1");
+        let prefixed = parse_semver("v0.3.0");
+        let prerelease = parse_semver("v1.2.3-rc.1");
+        let invalid = parse_semver("latest");
+
+        assert_eq!(plain, Some((0, 2, 1)));
+        assert_eq!(prefixed, Some((0, 3, 0)));
+        assert_eq!(prerelease, Some((1, 2, 3)));
+        assert_eq!(invalid, None);
+    }
+
+    #[test]
+    fn compares_versions_numerically_not_lexicographically() {
+        let minor_bump = is_newer_version("0.2.1", "v0.3.0");
+        let double_digit = is_newer_version("0.9.0", "v0.10.0");
+        let equal = is_newer_version("0.2.1", "v0.2.1");
+        let older = is_newer_version("0.3.0", "v0.2.9");
+
+        assert!(minor_bump);
+        assert!(double_digit);
+        assert!(!equal);
+        assert!(!older);
+    }
+
+    #[test]
+    fn selects_windows_zip_asset_ignoring_checksums() {
+        let assets = vec![
+            ReleaseAsset {
+                name: "SHA256SUMS.txt".to_string(),
+                browser_download_url: "https://example.com/SHA256SUMS.txt".to_string(),
+            },
+            ReleaseAsset {
+                name: "thoth-v0.3.0-windows-x86_64.zip".to_string(),
+                browser_download_url: "https://example.com/thoth.zip".to_string(),
+            },
+        ];
+
+        let pick = select_thoth_release_asset(&assets);
+
+        if cfg!(windows) {
+            assert_eq!(
+                pick.map(|a| a.name.as_str()),
+                Some("thoth-v0.3.0-windows-x86_64.zip")
+            );
+        }
+    }
+
+    #[test]
+    fn swaps_current_binary_with_new_binary_and_returns_backup_on_windows() {
+        let dir = tempdir().expect("tempdir");
+        let current = dir.path().join("thoth.exe");
+        let incoming = dir.path().join(".thoth-update.exe");
+        fs::write(&current, b"old-v0.2.1").expect("write old");
+        fs::write(&incoming, b"new-v0.3.0").expect("write new");
+
+        let backup = swap_binary(&current, &incoming).expect("swap");
+        let active_bytes = fs::read(&current).expect("read active");
+
+        assert_eq!(active_bytes, b"new-v0.3.0");
+        assert!(!incoming.exists());
+        if cfg!(windows) {
+            let backup_path = backup.expect("backup path on windows");
+            assert_eq!(fs::read(&backup_path).expect("read backup"), b"old-v0.2.1");
+        }
+    }
+}

@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
     version,
     about = "Record calls locally, transcribe with Whisper, and synthesize Obsidian Markdown via Ollama",
     long_about = None,
-    after_help = "Examples:\n  thoth ui                     Open the interactive Control Center (record, process, status, config)\n  thoth start                  Start a background recording (mic + system audio)\n  thoth start api-alignment    Start a named recording\n  thoth status                 Show active recording and pending queue\n  thoth stop                   Stop the active recording cleanly\n  thoth process                Transcribe and summarize all pending recordings\n  thoth process --last         Process only the most recent recording\n  thoth process --last 2       Process the 2 most recent recordings\n  thoth config                 Re-run interactive setup (vault, models, language)\n  thoth uninstall              Interactive uninstaller (tools, config, PATH, and optional vault)"
+    after_help = "Examples:\n  thoth ui                     Open the interactive Control Center (record, process, status, config)\n  thoth start                  Start a background recording (mic + system audio)\n  thoth start api-alignment    Start a named recording\n  thoth status                 Show active recording and pending queue\n  thoth stop                   Stop the active recording cleanly\n  thoth process                Transcribe and summarize all pending recordings\n  thoth process --last         Process only the most recent recording\n  thoth process --last 2       Process the 2 most recent recordings\n  thoth config                 Re-run interactive setup (vault, models, language)\n  thoth update                 Check GitHub Releases and update thoth in place\n  thoth uninstall              Interactive uninstaller (tools, config, PATH, and optional vault)"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -22,6 +22,13 @@ pub enum Command {
 
     /// Run interactive setup (vault path, Whisper & Ollama models, language)
     Config,
+
+    /// Check for a newer GitHub release and update thoth.exe in place
+    Update {
+        /// Only check whether a newer release is available without installing
+        #[arg(long)]
+        check: bool,
+    },
 
     /// Uninstall thoth (remove tools, config, PATH entry, and optionally vault data)
     Uninstall,
@@ -83,6 +90,15 @@ mod tests {
         let cli = Cli::try_parse_from(["thoth", "ui"]).expect("should parse");
 
         assert_eq!(cli.command, Some(Command::Ui));
+    }
+
+    #[test]
+    fn parses_update_subcommand_with_and_without_check_flag() {
+        let install = Cli::try_parse_from(["thoth", "update"]).expect("should parse");
+        let check_only = Cli::try_parse_from(["thoth", "update", "--check"]).expect("should parse");
+
+        assert_eq!(install.command, Some(Command::Update { check: false }));
+        assert_eq!(check_only.command, Some(Command::Update { check: true }));
     }
 
     #[test]

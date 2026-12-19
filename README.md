@@ -85,6 +85,7 @@ thoth status                  Show active recording and pending queue
 thoth stop                    Stop active recording and enqueue it
 thoth process [--last [N]]    Transcribe and summarize pending recordings
 thoth config                  Run setup wizard (Express or Custom)
+thoth update [--check]        Check GitHub Releases and update thoth in place
 thoth uninstall               Interactive uninstaller (keeps notes safe by default)
 ```
 

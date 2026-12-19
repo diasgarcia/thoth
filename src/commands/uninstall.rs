@@ -152,7 +152,15 @@ fn scan_inventory() -> Result<UninstallInventory> {
         .unwrap_or_else(|| PathBuf::from("."));
     let loaded_config = Config::load(&config_path).ok().flatten();
 
-    let tools_root = Config::default_tools_root();
+    #[cfg(windows)]
+    let thoth_home_env = read_windows_user_env("THOTH_HOME");
+    #[cfg(not(windows))]
+    let thoth_home_env = None;
+
+    let tools_root = thoth_home_env
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(Config::default_tools_root);
     let tools_exists = tools_root.exists();
     let tools_bytes = if tools_exists {
         dir_size_bytes(&tools_root)
@@ -208,11 +216,6 @@ fn scan_inventory() -> Result<UninstallInventory> {
         .unwrap_or_default();
     #[cfg(not(windows))]
     let matching_path_entries = Vec::new();
-
-    #[cfg(windows)]
-    let thoth_home_env = read_windows_user_env("THOTH_HOME");
-    #[cfg(not(windows))]
-    let thoth_home_env = None;
 
     #[cfg(windows)]
     let has_windows_app_entry = has_windows_uninstaller_registration();

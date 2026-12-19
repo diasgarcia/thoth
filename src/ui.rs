@@ -227,6 +227,7 @@ impl Drop for CursorGuard {
 #[derive(Debug, Clone)]
 pub struct PinnedScreen {
     subtitle: String,
+    badge: Option<String>,
     ansi_enabled: bool,
     initialized: bool,
 }
@@ -236,6 +237,7 @@ impl PinnedScreen {
         let ansi_enabled = std::env::var_os("NO_COLOR").is_none() && enable_ansi_support();
         Self {
             subtitle: subtitle.into(),
+            badge: None,
             ansi_enabled,
             initialized: false,
         }
@@ -245,10 +247,20 @@ impl PinnedScreen {
         self.subtitle = subtitle.into();
     }
 
+    pub fn set_badge(&mut self, badge: Option<String>) {
+        self.badge = badge;
+    }
+
     pub fn render_panel(&mut self, panel: &[PanelLine]) {
         if self.ansi_enabled {
             let max_cols = console_width().unwrap_or(118);
-            let frame = render_split_frame(&self.subtitle, panel, true, max_cols);
+            let frame = render_split_frame_with_badge(
+                &self.subtitle,
+                self.badge.as_deref(),
+                panel,
+                true,
+                max_cols,
+            );
             let mut out = io::stdout();
             if !self.initialized {
                 let _ = write!(out, "\x1b]0;thoth — {}\x07\x1b[2J\x1b[3J", self.subtitle);
@@ -263,6 +275,9 @@ impl PinnedScreen {
                 self.initialized = true;
             } else {
                 println!();
+            }
+            if let Some(ref b) = self.badge {
+                println!("{b}");
             }
             for line in panel {
                 println!("{}", line.text);
@@ -346,7 +361,13 @@ impl PinnedScreen {
                 )));
 
                 let max_cols = console_width().unwrap_or(118);
-                let frame = render_split_frame(&self.subtitle, &panel, true, max_cols);
+                let frame = render_split_frame_with_badge(
+                    &self.subtitle,
+                    self.badge.as_deref(),
+                    &panel,
+                    true,
+                    max_cols,
+                );
                 let menu = render_footer_menu(labels, selected, true, max_cols);
 
                 let mut out = io::stdout();
@@ -572,6 +593,16 @@ pub fn render_split_frame(
     use_color: bool,
     max_cols: usize,
 ) -> String {
+    render_split_frame_with_badge(subtitle, None, panel, use_color, max_cols)
+}
+
+pub fn render_split_frame_with_badge(
+    subtitle: &str,
+    badge: Option<&str>,
+    panel: &[PanelLine],
+    use_color: bool,
+    max_cols: usize,
+) -> String {
     let art_lines: Vec<&str> = ASCII_BANNER.lines().collect();
     let art_width = art_lines.iter().map(|l| l.len()).max().unwrap_or(0);
     let gap = 3usize;
@@ -585,6 +616,9 @@ pub fn render_split_frame(
     right_rows.push(PanelLine::bold(version_line));
     right_rows.push(PanelLine::dim(rule));
     right_rows.push(PanelLine::gold(subtitle));
+    if let Some(b) = badge {
+        right_rows.push(PanelLine::green(b));
+    }
     right_rows.push(PanelLine::empty());
     for item in panel {
         if right_rows.len() >= art_lines.len() {
