@@ -542,7 +542,6 @@ fn run_express_setup(
         PanelLine::normal(format!("Install : {}", tools_root.display())),
         PanelLine::normal(format!("Vault   : {}", vault_dir.display())),
         PanelLine::empty(),
-        PanelLine::cyan("Add thoth to Windows User PATH?"),
         PanelLine::dim("Lets you run `thoth` from any terminal window."),
     ];
     let path_choices = vec![
@@ -552,7 +551,7 @@ fn run_express_setup(
     let Some(path_pick) = prompt_select(
         &mut screen,
         &path_panel,
-        "Windows User PATH",
+        "Add thoth to Windows User PATH?",
         &path_choices,
         0,
     )?
