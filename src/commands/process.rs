@@ -46,6 +46,15 @@ pub struct ProcessedSession {
     pub timings: ProcessingTimings,
 }
 
+pub fn build_transcriber(cfg: &Config) -> WhisperCliTranscriber {
+    WhisperCliTranscriber::new(
+        cfg.whisper_bin.clone(),
+        cfg.whisper_model.clone(),
+        cfg.whisper_vad_model.clone(),
+        cfg.whisper_language.clone(),
+    )
+}
+
 pub fn run_process(
     cfg: &Config,
     last: Option<usize>,
@@ -61,12 +70,7 @@ pub fn run_process(
         return Ok(());
     }
 
-    let transcriber = WhisperCliTranscriber::new(
-        cfg.whisper_bin.clone(),
-        cfg.whisper_model.clone(),
-        cfg.whisper_vad_model.clone(),
-        cfg.whisper_language.clone(),
-    );
+    let transcriber = build_transcriber(cfg);
     let summarizer = cfg.build_summarizer()?;
 
     let disposition = if keep_audio {
@@ -213,6 +217,28 @@ pub fn process_single_session(
     })
 }
 
+pub fn finalize_session_audio(
+    cfg: &Config,
+    session: &QueuedSession,
+    slug: &str,
+    keep: bool,
+    verbose: bool,
+) -> Result<Option<PathBuf>> {
+    let archived = if keep {
+        Some(archive_session_audio(cfg, session, slug, verbose)?)
+    } else {
+        None
+    };
+
+    fs::remove_dir_all(&session.dir)
+        .with_context(|| format!("failed to clean queue folder {}", session.dir.display()))?;
+
+    if !keep && verbose {
+        println!("  Audio deleted.");
+    }
+    Ok(archived)
+}
+
 fn handle_audio_after_process(
     cfg: &Config,
     session: &QueuedSession,
@@ -245,20 +271,16 @@ fn handle_audio_after_process(
         }
     };
 
-    if keep {
-        archive_session_audio(cfg, session, slug)?;
-    }
-
-    fs::remove_dir_all(&session.dir)
-        .with_context(|| format!("failed to clean queue folder {}", session.dir.display()))?;
-
-    if !keep {
-        println!("  Audio deleted.");
-    }
+    finalize_session_audio(cfg, session, slug, keep, true)?;
     Ok(())
 }
 
-fn archive_session_audio(cfg: &Config, session: &QueuedSession, slug: &str) -> Result<()> {
+fn archive_session_audio(
+    cfg: &Config,
+    session: &QueuedSession,
+    slug: &str,
+    verbose: bool,
+) -> Result<PathBuf> {
     let archive_dir = build_audio_archive_dir(&cfg.vault_dir, session.meta.started_at, slug);
     let mic_wav = session.dir.join(MIC_WAV_NAME);
     let sys_wav = session.dir.join(SYSTEM_WAV_NAME);
@@ -279,12 +301,14 @@ fn archive_session_audio(cfg: &Config, session: &QueuedSession, slug: &str) -> R
     spinner.finish_and_clear();
     result?;
 
-    println!(
-        "  ✓ Audio archived (.ogg) in {:.1}s: {}",
-        started.elapsed().as_secs_f64(),
-        archive_dir.display()
-    );
-    Ok(())
+    if verbose {
+        println!(
+            "  ✓ Audio archived (.ogg) in {:.1}s: {}",
+            started.elapsed().as_secs_f64(),
+            archive_dir.display()
+        );
+    }
+    Ok(archive_dir)
 }
 
 fn compress_if_nonempty(ffmpeg_bin: &Path, wav: &Path, ogg: &Path) -> Result<()> {
