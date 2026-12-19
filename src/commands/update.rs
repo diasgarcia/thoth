@@ -25,6 +25,9 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+const THOTH_LATEST_RELEASE_WEB: &str = "https://github.com/diasgarcia/thoth/releases/latest";
+const THOTH_RELEASE_DOWNLOAD_BASE: &str = "https://github.com/diasgarcia/thoth/releases/download";
+const THOTH_RELEASE_TAG_BASE: &str = "https://github.com/diasgarcia/thoth/releases/tag";
 const THOTH_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/diasgarcia/thoth/releases/latest";
 const UPDATE_CACHE_FILENAME: &str = "update-check.toml";
@@ -48,7 +51,14 @@ pub struct UpdateCheckCache {
 #[derive(Debug, Default)]
 pub struct UpdateOutcome {
     pub updated_to: Option<String>,
+    pub available_update: Option<String>,
     pub deferred_cleanup_paths: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdateCheckState {
+    pub available: Option<String>,
+    pub finished: bool,
 }
 
 pub fn current_version_tag() -> String {
@@ -146,37 +156,39 @@ pub fn swap_binary(current_exe: &Path, new_exe: &Path) -> Result<Option<PathBuf>
     }
 }
 
-pub fn spawn_background_update_check() -> Arc<Mutex<Option<String>>> {
-    let slot = Arc::new(Mutex::new(None));
+pub fn spawn_background_update_check() -> Arc<Mutex<UpdateCheckState>> {
+    let slot = Arc::new(Mutex::new(UpdateCheckState::default()));
     let current = env!("CARGO_PKG_VERSION");
     let now = Utc::now().timestamp();
 
     if let Some(cache) = load_cache() {
-        if is_newer_version(current, &cache.latest_tag)
-            && let Ok(mut guard) = slot.lock()
-        {
-            *guard = Some(cache.latest_tag.clone());
+        let cached_update =
+            is_newer_version(current, &cache.latest_tag).then_some(cache.latest_tag);
+        let is_fresh = now - cache.checked_at_unix < UPDATE_CHECK_TTL_SECS;
+        if let Ok(mut guard) = slot.lock() {
+            guard.available = cached_update;
+            guard.finished = is_fresh;
         }
-        if now - cache.checked_at_unix < UPDATE_CHECK_TTL_SECS {
+        if is_fresh {
             return slot;
         }
     }
 
     let bg_slot = Arc::clone(&slot);
     thread::spawn(move || {
-        let Ok(release) = fetch_latest_release(Duration::from_secs(3)) else {
-            return;
-        };
-        let _ = save_cache(&UpdateCheckCache {
-            checked_at_unix: Utc::now().timestamp(),
-            latest_tag: release.tag_name.clone(),
-        });
+        let fetched = fetch_latest_release(Duration::from_secs(4)).ok();
+        if let Some(ref release) = fetched {
+            let _ = save_cache(&UpdateCheckCache {
+                checked_at_unix: Utc::now().timestamp(),
+                latest_tag: release.tag_name.clone(),
+            });
+        }
         if let Ok(mut guard) = bg_slot.lock() {
-            if is_newer_version(current, &release.tag_name) {
-                *guard = Some(release.tag_name);
-            } else {
-                *guard = None;
+            if let Some(release) = fetched {
+                guard.available =
+                    is_newer_version(current, &release.tag_name).then_some(release.tag_name);
             }
+            guard.finished = true;
         }
     });
 
@@ -352,7 +364,11 @@ pub fn run_update_interactive(screen: &mut PinnedScreen) -> Result<UpdateOutcome
     ];
 
     if screen.select_with_preview_cancellable("Update thoth", &confirm_options, 0)? != Some(0) {
-        return Ok(UpdateOutcome::default());
+        return Ok(UpdateOutcome {
+            updated_to: None,
+            available_update: Some(release.tag_name),
+            deferred_cleanup_paths: Vec::new(),
+        });
     }
 
     let mut steps = vec![
@@ -405,6 +421,7 @@ pub fn run_update_interactive(screen: &mut PinnedScreen) -> Result<UpdateOutcome
 
     Ok(UpdateOutcome {
         updated_to: Some(release.tag_name),
+        available_update: None,
         deferred_cleanup_paths: backup.into_iter().collect(),
     })
 }
@@ -439,11 +456,68 @@ fn download_and_install_release(release: &ThothRelease) -> Result<UpdateOutcome>
 
     Ok(UpdateOutcome {
         updated_to: Some(release.tag_name.clone()),
+        available_update: None,
         deferred_cleanup_paths: backup.into_iter().collect(),
     })
 }
 
+pub fn extract_tag_from_release_url(url: &str) -> Option<String> {
+    let (_, after) = url.split_once("/releases/tag/")?;
+    let tag = after.split(['/', '?', '#']).next()?.trim();
+    parse_semver(tag)?;
+    Some(tag.to_string())
+}
+
+pub fn build_release_from_tag(tag: &str) -> ThothRelease {
+    let assets = vec![
+        ReleaseAsset {
+            name: format!("thoth-{tag}-windows-x86_64.zip"),
+            browser_download_url: format!(
+                "{THOTH_RELEASE_DOWNLOAD_BASE}/{tag}/thoth-{tag}-windows-x86_64.zip"
+            ),
+        },
+        ReleaseAsset {
+            name: format!("thoth-{tag}-macos-aarch64.tar.gz"),
+            browser_download_url: format!(
+                "{THOTH_RELEASE_DOWNLOAD_BASE}/{tag}/thoth-{tag}-macos-aarch64.tar.gz"
+            ),
+        },
+        ReleaseAsset {
+            name: format!("thoth-{tag}-linux-x86_64.tar.gz"),
+            browser_download_url: format!(
+                "{THOTH_RELEASE_DOWNLOAD_BASE}/{tag}/thoth-{tag}-linux-x86_64.tar.gz"
+            ),
+        },
+    ];
+    ThothRelease {
+        tag_name: tag.to_string(),
+        html_url: format!("{THOTH_RELEASE_TAG_BASE}/{tag}"),
+        assets,
+    }
+}
+
 fn fetch_latest_release(timeout: Duration) -> Result<ThothRelease> {
+    fetch_latest_release_via_redirect(timeout).or_else(|_| fetch_latest_release_via_api(timeout))
+}
+
+fn fetch_latest_release_via_redirect(timeout: Duration) -> Result<ThothRelease> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(timeout)
+        .timeout_read(timeout)
+        .redirects(0)
+        .build();
+    let resp = agent
+        .head(THOTH_LATEST_RELEASE_WEB)
+        .set("User-Agent", "thoth-cli")
+        .call()
+        .context("failed to resolve latest thoth release redirect from GitHub")?;
+    let target = resp.header("location").unwrap_or_else(|| resp.get_url());
+    let tag = extract_tag_from_release_url(target)
+        .with_context(|| format!("could not extract release tag from redirect URL: {target}"))?;
+    Ok(build_release_from_tag(&tag))
+}
+
+fn fetch_latest_release_via_api(timeout: Duration) -> Result<ThothRelease> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(timeout)
         .timeout_read(timeout)
@@ -569,5 +643,41 @@ mod tests {
         assert_eq!(parsed_win.as_deref(), Some("0.3.0"));
         assert_eq!(parsed_prefixed.as_deref(), Some("0.3.1"));
         assert_eq!(parsed_invalid, None);
+    }
+
+    #[test]
+    fn extracts_semver_tag_from_github_release_redirect_url() {
+        let standard = "https://github.com/diasgarcia/thoth/releases/tag/v0.3.1";
+        let with_query = "https://github.com/diasgarcia/thoth/releases/tag/v1.2.3?ref=latest";
+        let releases_page = "https://github.com/diasgarcia/thoth/releases";
+
+        let tag_standard = extract_tag_from_release_url(standard);
+        let tag_query = extract_tag_from_release_url(with_query);
+        let tag_invalid = extract_tag_from_release_url(releases_page);
+
+        assert_eq!(tag_standard.as_deref(), Some("v0.3.1"));
+        assert_eq!(tag_query.as_deref(), Some("v1.2.3"));
+        assert_eq!(tag_invalid, None);
+    }
+
+    #[test]
+    fn builds_release_download_assets_from_tag() {
+        let release = build_release_from_tag("v0.3.1");
+
+        let selected = select_thoth_release_asset(&release.assets);
+
+        assert_eq!(release.tag_name, "v0.3.1");
+        assert_eq!(
+            release.html_url,
+            "https://github.com/diasgarcia/thoth/releases/tag/v0.3.1"
+        );
+        if cfg!(windows) {
+            let asset = selected.expect("windows asset");
+            assert_eq!(asset.name, "thoth-v0.3.1-windows-x86_64.zip");
+            assert_eq!(
+                asset.browser_download_url,
+                "https://github.com/diasgarcia/thoth/releases/download/v0.3.1/thoth-v0.3.1-windows-x86_64.zip"
+            );
+        }
     }
 }
