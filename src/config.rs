@@ -536,15 +536,30 @@ fn run_express_setup(
     };
     let vault_dir = PathBuf::from(vault_str.trim());
 
-    let Some(add_to_path) = prompt_confirm(
+    let path_panel = vec![
+        PanelLine::gold("Express Setup — Windows User PATH"),
+        PanelLine::empty(),
+        PanelLine::normal(format!("Install : {}", tools_root.display())),
+        PanelLine::normal(format!("Vault   : {}", vault_dir.display())),
+        PanelLine::empty(),
+        PanelLine::cyan("Add thoth to Windows User PATH?"),
+        PanelLine::dim("Lets you run `thoth` from any terminal window."),
+    ];
+    let path_choices = vec![
+        "Yes — add to Windows User PATH (recommended)".to_string(),
+        "No — Start Menu shortcut only".to_string(),
+    ];
+    let Some(path_pick) = prompt_select(
         &mut screen,
-        &dir_panel,
-        "Add thoth to Windows User PATH (run `thoth` from any terminal)?",
-        true,
+        &path_panel,
+        "Windows User PATH",
+        &path_choices,
+        0,
     )?
     else {
         return Ok(None);
     };
+    let add_to_path = path_pick == 0;
 
     let effective_base = Config::defaults_for_tools_root(&tools_root);
     let models_dir = tools_root.join("models");

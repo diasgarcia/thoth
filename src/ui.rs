@@ -541,13 +541,20 @@ impl PinnedScreen {
         panel: &[PanelLine],
         default_yes: bool,
     ) -> Result<Option<bool>> {
+        let mut enriched = panel.to_vec();
+        if !enriched.is_empty() {
+            enriched.push(PanelLine::empty());
+        }
+        for wrapped in wrap_text(prompt, 54) {
+            enriched.push(PanelLine::cyan(wrapped));
+        }
         let options = [
-            SelectOption::new("Yes", panel.to_vec()),
-            SelectOption::new("No", panel.to_vec()),
+            SelectOption::new("Yes", enriched.clone()),
+            SelectOption::new("No", enriched),
         ];
         let default_idx = if default_yes { 0 } else { 1 };
         Ok(self
-            .select_with_preview_cancellable(prompt, &options, default_idx)?
+            .select_with_preview_cancellable("Confirm", &options, default_idx)?
             .map(|idx| idx == 0))
     }
 
@@ -821,6 +828,38 @@ fn apply_input_event(
             InputStep::Submit(buf.clone())
         }
     }
+}
+
+pub fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
+    if max_width == 0 {
+        return vec![text.to_string()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut current_len = 0usize;
+
+    for word in text.split_whitespace() {
+        let word_len = word.chars().count();
+        if current.is_empty() {
+            current.push_str(word);
+            current_len = word_len;
+        } else if current_len + 1 + word_len <= max_width {
+            current.push(' ');
+            current.push_str(word);
+            current_len += 1 + word_len;
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current.push_str(word);
+            current_len = word_len;
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
 }
 
 fn tail_chars(s: &str, max_chars: usize) -> String {
@@ -1330,5 +1369,20 @@ mod tests {
         assert_eq!(all_enter, MultiSelectStep::Submit(vec![0, 1, 2]));
         assert_eq!(cleared_count, 0);
         assert_eq!(cancelled, MultiSelectStep::Cancel);
+    }
+
+    #[test]
+    fn wraps_long_confirmation_prompts_cleanly_on_word_boundaries() {
+        let prompt = "Add thoth to Windows User PATH so you can run thoth from any terminal?";
+
+        let wrapped = wrap_text(prompt, 36);
+
+        assert_eq!(
+            wrapped,
+            vec![
+                "Add thoth to Windows User PATH so",
+                "you can run thoth from any terminal?",
+            ]
+        );
     }
 }
