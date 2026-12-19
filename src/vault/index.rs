@@ -96,6 +96,10 @@ impl VaultIndex {
             .sort_by(|a, b| a.date.cmp(&b.date).then(a.file.cmp(&b.file)));
     }
 
+    pub fn remove_note_by_file(&mut self, file: &str) {
+        self.notes.retain(|n| n.file != file);
+    }
+
     pub fn recent_notes(&self, limit: usize) -> Vec<&NoteEntry> {
         let skip = self.notes.len().saturating_sub(limit);
         self.notes.iter().skip(skip).collect()

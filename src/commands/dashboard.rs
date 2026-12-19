@@ -10,6 +10,7 @@ use crate::commands::process::{
     process_single_session,
 };
 use crate::commands::record::{StatusSnapshot, inspect_status, start_recording, stop_recording};
+use crate::commands::reprocess;
 use crate::commands::uninstall::{self, format_bytes};
 use crate::commands::update::{
     current_version_tag, run_update_interactive, spawn_background_update_check,
@@ -30,6 +31,7 @@ enum MainMenuAction {
     Update,
     RecordOrMonitor,
     ProcessQueue,
+    Reprocess,
     Status,
     Config,
     Uninstall,
@@ -118,6 +120,7 @@ pub fn run_dashboard(initial_cfg: Config, own_console: bool) -> Result<Dashboard
                 }
             }
             MainMenuAction::ProcessQueue => handle_process_queue(&cfg, &mut screen),
+            MainMenuAction::Reprocess => reprocess::run_reprocess_interactive(&cfg, &mut screen),
             MainMenuAction::Status => handle_status_screen(&cfg, &mut screen),
             MainMenuAction::Config => handle_config_screen(&mut cfg, &mut screen),
             MainMenuAction::Uninstall => {
@@ -182,6 +185,9 @@ fn main_menu_entries(
     };
     labels.push(process_label);
     actions.push(MainMenuAction::ProcessQueue);
+
+    labels.push("Reprocess existing notes (LLM / full audio)".to_string());
+    actions.push(MainMenuAction::Reprocess);
 
     labels.push("Status & overview".to_string());
     actions.push(MainMenuAction::Status);
@@ -294,6 +300,31 @@ fn build_main_menu_preview(
                 lines.push(PanelLine::empty());
                 lines.push(PanelLine::dim(
                     "Choose to process all, latest, or a specific one.",
+                ));
+            }
+            lines
+        }
+        MainMenuAction::Reprocess => {
+            let existing = reprocess::list_existing_sessions(&cfg.vault_dir).unwrap_or_default();
+            let audio_count = existing.iter().filter(|s| s.has_audio()).count();
+            let mut lines = vec![
+                PanelLine::gold("Reprocess existing notes"),
+                PanelLine::empty(),
+                PanelLine::normal(format!("Notes   : {} in vault", existing.len())),
+                PanelLine::normal(format!("Audio   : {audio_count} with archived .ogg")),
+                PanelLine::normal(format!("LLM     : {}", cfg.llm_model)),
+                PanelLine::empty(),
+            ];
+            if existing.is_empty() {
+                lines.push(PanelLine::dim("No processed notes in vault yet."));
+            } else {
+                for s in existing.iter().take(4) {
+                    let mark = if s.has_audio() { "♪ " } else { "· " };
+                    lines.push(PanelLine::dim(format!("  {mark}{}", s.display_label)));
+                }
+                lines.push(PanelLine::empty());
+                lines.push(PanelLine::dim(
+                    "Pick 1, several, or all notes (LLM-only or full audio).",
                 ));
             }
             lines

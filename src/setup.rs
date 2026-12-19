@@ -608,9 +608,17 @@ pub fn ensure_diarization_tools(
 }
 
 pub fn ensure_installed_in_user_path(tools_root: &Path, auto_confirm: bool) -> Result<()> {
+    ensure_installed_with_options(tools_root, auto_confirm, true)
+}
+
+pub fn ensure_installed_with_options(
+    tools_root: &Path,
+    auto_confirm: bool,
+    add_to_path: bool,
+) -> Result<()> {
     #[cfg(not(windows))]
     {
-        let _ = (tools_root, auto_confirm);
+        let _ = (tools_root, auto_confirm, add_to_path);
         Ok(())
     }
 
@@ -634,7 +642,7 @@ pub fn ensure_installed_in_user_path(tools_root: &Path, auto_confirm: bool) -> R
             || path_contains_dir(&current_proc_path, exe_dir);
 
         if running_from_install_dir {
-            if !install_dir_on_path {
+            if add_to_path && !install_dir_on_path {
                 let should_add = auto_confirm
                     || Confirm::new()
                         .with_prompt(format!(
@@ -688,7 +696,7 @@ pub fn ensure_installed_in_user_path(tools_root: &Path, auto_confirm: bool) -> R
             println!("  ✓ Installed thoth.exe -> {}", installed.display());
         }
 
-        if !install_dir_on_path {
+        if add_to_path && !install_dir_on_path {
             add_dir_to_windows_user_path(&install_dir, &user_path)?;
             if !auto_confirm {
                 println!(

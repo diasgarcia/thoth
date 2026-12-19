@@ -1,6 +1,7 @@
 pub mod dashboard;
 pub mod process;
 pub mod record;
+pub mod reprocess;
 pub mod uninstall;
 pub mod update;
 
@@ -78,6 +79,11 @@ pub fn run(cli: Cli, own_console: bool) -> Result<RunOutcome> {
         }) => {
             let cfg = Config::load_or_run_wizard()?;
             process::run_process(&cfg, last, keep_audio, delete_audio)?;
+            Ok(RunOutcome::default())
+        }
+        Some(Command::Reprocess { full, all, last }) => {
+            let cfg = Config::load_or_run_wizard()?;
+            reprocess::run_reprocess_cli(&cfg, full, all, last)?;
             Ok(RunOutcome::default())
         }
         Some(Command::RecordDaemon { session_dir }) => {
