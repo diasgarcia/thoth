@@ -378,6 +378,7 @@ impl PinnedScreen {
 
         #[cfg(windows)]
         if self.ansi_enabled && has_interactive_console_input() {
+            let _raw = RawInputGuard::enter();
             let _cursor = CursorGuard::hide(true);
             loop {
                 if should_reload() {
@@ -430,11 +431,8 @@ impl PinnedScreen {
                     Some(NavKey::Enter) => {
                         return Ok(SelectOutcome::Selected(selected));
                     }
-                    Some(NavKey::Escape) => {
+                    Some(NavKey::Escape | NavKey::Interrupt) => {
                         return Ok(SelectOutcome::Cancelled);
-                    }
-                    Some(NavKey::Interrupt) => {
-                        bail!("cancelled by user");
                     }
                 }
             }
@@ -454,7 +452,124 @@ impl PinnedScreen {
         Ok(SelectOutcome::Selected(pick))
     }
 
+    pub fn confirm_cancellable(
+        &mut self,
+        prompt: &str,
+        panel: &[PanelLine],
+        default_yes: bool,
+    ) -> Result<Option<bool>> {
+        let options = [
+            SelectOption::new("Yes", panel.to_vec()),
+            SelectOption::new("No", panel.to_vec()),
+        ];
+        let default_idx = if default_yes { 0 } else { 1 };
+        Ok(self
+            .select_with_preview_cancellable(prompt, &options, default_idx)?
+            .map(|idx| idx == 0))
+    }
+
+    pub fn input_cancellable(
+        &mut self,
+        prompt: &str,
+        panel: &[PanelLine],
+        default_val: Option<&str>,
+        allow_empty: bool,
+        secret: bool,
+    ) -> Result<Option<String>> {
+        #[cfg(windows)]
+        if self.ansi_enabled && has_interactive_console_input() {
+            let _raw = RawInputGuard::enter();
+            let mut buf = String::new();
+            let mut validation_hint: Option<&str> = None;
+
+            loop {
+                let max_cols = console_width().unwrap_or(118);
+                let frame = render_split_frame_with_badge(
+                    &self.subtitle,
+                    self.badge.as_deref(),
+                    panel,
+                    true,
+                    max_cols,
+                );
+
+                let header = match default_val {
+                    Some(def) if !def.is_empty() && !secret => {
+                        let shown_def =
+                            truncate_chars(def, max_cols.saturating_sub(prompt.len() + 26).max(12));
+                        format!("{prompt} [{shown_def}] (Enter, Esc to back)")
+                    }
+                    _ => format!("{prompt} (Enter, Esc to back)"),
+                };
+                let display_val = if secret {
+                    "*".repeat(buf.chars().count())
+                } else {
+                    buf.clone()
+                };
+                let max_input_width = max_cols.saturating_sub(6).max(16);
+                let visible_input = tail_chars(&display_val, max_input_width);
+
+                let mut out = io::stdout();
+                if !self.initialized {
+                    let _ = write!(out, "\x1b]0;thoth — {}\x07\x1b[2J\x1b[3J", self.subtitle);
+                    self.initialized = true;
+                }
+                let hint_line = validation_hint
+                    .map(|msg| format!("\n  \x1b[31m{msg}\x1b[0m\x1b[K"))
+                    .unwrap_or_default();
+                let _ = write!(
+                    out,
+                    "\x1b[H{frame}\x1b[K\n  \x1b[2m{}\x1b[0m\x1b[K\n  \x1b[1;36m❯\x1b[0m {visible_input}\x1b[K{hint_line}\x1b[J",
+                    truncate_chars(&header, max_cols.saturating_sub(2))
+                );
+                let _ = out.flush();
+
+                let ev = read_input_event()?;
+                match apply_input_event(&mut buf, ev, default_val, allow_empty) {
+                    InputStep::Continue => {
+                        validation_hint = None;
+                    }
+                    InputStep::EmptyNotAllowed => {
+                        validation_hint = Some("Value cannot be empty (or press Esc to go back).");
+                    }
+                    InputStep::Submit(value) => return Ok(Some(value)),
+                    InputStep::Cancel => return Ok(None),
+                }
+            }
+        }
+
+        // Fallback for non-Windows or redirected stdin.
+        self.render_panel(panel);
+        if secret {
+            let val = dialoguer::Password::new()
+                .with_prompt(prompt)
+                .allow_empty_password(allow_empty)
+                .interact()?;
+            return Ok(Some(val));
+        }
+        let mut inp = dialoguer::Input::<String>::new().with_prompt(prompt);
+        if let Some(def) = default_val {
+            inp = inp.default(def.to_string());
+        } else if allow_empty {
+            inp = inp.allow_empty(true);
+        }
+        Ok(Some(inp.interact_text()?))
+    }
+
     pub fn wait_enter_to_continue(&self, prompt: &str) {
+        #[cfg(windows)]
+        if self.ansi_enabled && has_interactive_console_input() {
+            let _raw = RawInputGuard::enter();
+            let _cursor = CursorGuard::hide(true);
+            print!("  {prompt}");
+            let _ = io::stdout().flush();
+            loop {
+                match read_nav_key() {
+                    Ok(NavKey::Enter | NavKey::Escape | NavKey::Interrupt) | Err(_) => return,
+                    Ok(_) => continue,
+                }
+            }
+        }
+
         print!("  {prompt}");
         let _ = io::stdout().flush();
         let mut buf = String::new();
@@ -520,6 +635,181 @@ fn render_footer_menu(
         }
     }
     out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputEvent {
+    Char(char),
+    Backspace,
+    ClearLine,
+    Submit,
+    Cancel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InputStep {
+    Continue,
+    EmptyNotAllowed,
+    Submit(String),
+    Cancel,
+}
+
+fn apply_input_event(
+    buf: &mut String,
+    event: InputEvent,
+    default_val: Option<&str>,
+    allow_empty: bool,
+) -> InputStep {
+    match event {
+        InputEvent::Char(ch) => {
+            buf.push(ch);
+            InputStep::Continue
+        }
+        InputEvent::Backspace => {
+            buf.pop();
+            InputStep::Continue
+        }
+        InputEvent::ClearLine => {
+            buf.clear();
+            InputStep::Continue
+        }
+        InputEvent::Cancel => InputStep::Cancel,
+        InputEvent::Submit => {
+            if buf.is_empty() {
+                if let Some(def) = default_val {
+                    return InputStep::Submit(def.to_string());
+                }
+                if !allow_empty {
+                    return InputStep::EmptyNotAllowed;
+                }
+            }
+            InputStep::Submit(buf.clone())
+        }
+    }
+}
+
+fn tail_chars(s: &str, max_chars: usize) -> String {
+    let total = s.chars().count();
+    if total <= max_chars {
+        return s.to_string();
+    }
+    let skip = total - max_chars;
+    s.chars().skip(skip).collect()
+}
+
+#[cfg(windows)]
+struct RawInputGuard {
+    handle: isize,
+    original_mode: Option<u32>,
+}
+
+#[cfg(windows)]
+impl RawInputGuard {
+    fn enter() -> Self {
+        const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+        const INVALID_HANDLE_VALUE: isize = -1;
+        const ENABLE_PROCESSED_INPUT: u32 = 0x0001;
+
+        // SAFETY: Standard Win32 console mode query/update on stdin handle.
+        unsafe {
+            let handle = GetStdHandle(STD_INPUT_HANDLE);
+            if handle == 0 || handle == INVALID_HANDLE_VALUE {
+                return Self {
+                    handle: 0,
+                    original_mode: None,
+                };
+            }
+            let mut mode = 0u32;
+            if GetConsoleMode(handle, &mut mode) == 0 {
+                return Self {
+                    handle: 0,
+                    original_mode: None,
+                };
+            }
+            let _ = SetConsoleMode(handle, mode & !ENABLE_PROCESSED_INPUT);
+            Self {
+                handle,
+                original_mode: Some(mode),
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RawInputGuard {
+    fn drop(&mut self) {
+        if let Some(mode) = self.original_mode {
+            // SAFETY: Restores the original Win32 console input mode saved in enter().
+            unsafe {
+                let _ = SetConsoleMode(self.handle, mode);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn read_input_event() -> Result<InputEvent> {
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const KEY_EVENT: u16 = 0x0001;
+    const VK_BACK: u16 = 0x08;
+    const VK_RETURN: u16 = 0x0D;
+    const VK_ESCAPE: u16 = 0x1B;
+    const VK_C: u16 = 0x43;
+    const VK_U: u16 = 0x55;
+    const CTRL_MASK: u32 = 0x0008 | 0x0004;
+
+    // SAFETY: Standard Win32 console input read on stdin handle.
+    unsafe {
+        let handle = GetStdHandle(STD_INPUT_HANDLE);
+        let mut high_surrogate: Option<u16> = None;
+
+        loop {
+            let mut record = std::mem::zeroed::<InputRecord>();
+            let mut read = 0u32;
+            if ReadConsoleInputW(handle, &mut record, 1, &mut read) == 0 {
+                bail!("failed to read console input");
+            }
+            if read == 0 || record.event_type != KEY_EVENT || record.key_event.b_key_down == 0 {
+                continue;
+            }
+            let vk = record.key_event.w_virtual_key_code;
+            let ctrl = (record.key_event.dw_control_key_state & CTRL_MASK) != 0;
+            let u16_ch = record.key_event.unicode_char;
+
+            if ctrl && vk == VK_C {
+                return Ok(InputEvent::Cancel);
+            }
+            if ctrl && (vk == VK_U || vk == VK_BACK) {
+                return Ok(InputEvent::ClearLine);
+            }
+            match vk {
+                VK_ESCAPE => return Ok(InputEvent::Cancel),
+                VK_RETURN => return Ok(InputEvent::Submit),
+                VK_BACK => return Ok(InputEvent::Backspace),
+                _ => {}
+            }
+            if u16_ch == 0 {
+                continue;
+            }
+            if (0xD800..=0xDBFF).contains(&u16_ch) {
+                high_surrogate = Some(u16_ch);
+                continue;
+            }
+            if let Some(hi) = high_surrogate.take() {
+                if (0xDC00..=0xDFFF).contains(&u16_ch)
+                    && let Some(Ok(ch)) = char::decode_utf16([hi, u16_ch]).next()
+                {
+                    return Ok(InputEvent::Char(ch));
+                }
+                continue;
+            }
+            if let Some(ch) = char::from_u32(u32::from(u16_ch))
+                && !ch.is_control()
+            {
+                return Ok(InputEvent::Char(ch));
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -855,5 +1145,28 @@ mod tests {
         assert_eq!(rendered_mid.lines().count(), 4);
         assert!(rendered_mid.contains("▲"));
         assert!(rendered_mid.contains("▼"));
+    }
+
+    #[test]
+    fn handles_cancellable_text_input_editing_defaults_and_escape() {
+        let mut buf = String::new();
+
+        let s1 = apply_input_event(&mut buf, InputEvent::Char('a'), Some("def"), false);
+        let s2 = apply_input_event(&mut buf, InputEvent::Char('b'), Some("def"), false);
+        let s3 = apply_input_event(&mut buf, InputEvent::Backspace, Some("def"), false);
+        let submitted = apply_input_event(&mut buf, InputEvent::Submit, Some("def"), false);
+
+        buf.clear();
+        let default_submit = apply_input_event(&mut buf, InputEvent::Submit, Some("def"), false);
+        let empty_rejected = apply_input_event(&mut buf, InputEvent::Submit, None, false);
+        let cancelled = apply_input_event(&mut buf, InputEvent::Cancel, None, false);
+
+        assert_eq!(s1, InputStep::Continue);
+        assert_eq!(s2, InputStep::Continue);
+        assert_eq!(s3, InputStep::Continue);
+        assert_eq!(submitted, InputStep::Submit("a".to_string()));
+        assert_eq!(default_submit, InputStep::Submit("def".to_string()));
+        assert_eq!(empty_rejected, InputStep::EmptyNotAllowed);
+        assert_eq!(cancelled, InputStep::Cancel);
     }
 }

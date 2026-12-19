@@ -12,8 +12,9 @@ use crate::llm::openai_compat::OpenAiCompatClient;
 #[cfg(windows)]
 use crate::setup::write_windows_user_env;
 use crate::setup::{
-    download_file_with_progress, ensure_ffmpeg_binary, ensure_installed_in_user_path,
-    ensure_ollama_binary, ensure_whisper_binary, find_on_path, paths_equal,
+    DIARIZATION_BIN_NAME, download_file_with_progress, ensure_diarization_tools,
+    ensure_ffmpeg_binary, ensure_installed_in_user_path, ensure_ollama_binary,
+    ensure_whisper_binary, find_on_path, paths_equal,
 };
 use crate::ui::{PanelLine, PinnedScreen, SelectOption, StepItem, StepState};
 
@@ -23,6 +24,9 @@ const DEFAULT_DEEPSEEK_URL: &str = "https://api.deepseek.com";
 const DEFAULT_DEEPSEEK_MODEL: &str = "deepseek-flash";
 const DEFAULT_WHISPER_MODEL: &str = "ggml-large-v3.bin";
 const DEFAULT_WHISPER_VAD_MODEL: &str = "ggml-silero-v6.2.0.bin";
+const DEFAULT_DIARIZATION_SEG_MODEL: &str = "pyannote-segmentation-3.0.onnx";
+const DEFAULT_DIARIZATION_EMB_MODEL: &str = "wespeaker-resnet34-lm.onnx";
+pub const DEFAULT_DIARIZATION_THRESHOLD: f32 = 0.65;
 const WHISPER_HF_BASE: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
 const SILERO_VAD_HF_URL: &str =
     "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin";
@@ -39,7 +43,7 @@ pub enum LlmProvider {
     OpenaiCompatible,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Config {
     #[serde(default = "Config::current_config_version")]
     pub config_version: u32,
@@ -62,6 +66,16 @@ pub struct Config {
     pub llm_api_key: Option<String>,
     pub summary_language: String,
     pub speaker_name: String,
+    #[serde(default)]
+    pub diarization_enabled: bool,
+    #[serde(default = "Config::default_diarization_bin")]
+    pub diarization_bin: PathBuf,
+    #[serde(default = "Config::default_diarization_seg_model")]
+    pub diarization_seg_model: PathBuf,
+    #[serde(default = "Config::default_diarization_emb_model")]
+    pub diarization_emb_model: PathBuf,
+    #[serde(default = "Config::default_diarization_threshold")]
+    pub diarization_threshold: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +135,28 @@ impl Config {
             .unwrap_or_else(|| Self::default_tools_root().join("ollama").join("ollama.exe"))
     }
 
+    pub fn default_diarization_bin() -> PathBuf {
+        Self::default_tools_root()
+            .join("diarization")
+            .join(DIARIZATION_BIN_NAME)
+    }
+
+    pub fn default_diarization_seg_model() -> PathBuf {
+        Self::default_tools_root()
+            .join("models")
+            .join(DEFAULT_DIARIZATION_SEG_MODEL)
+    }
+
+    pub fn default_diarization_emb_model() -> PathBuf {
+        Self::default_tools_root()
+            .join("models")
+            .join(DEFAULT_DIARIZATION_EMB_MODEL)
+    }
+
+    pub fn default_diarization_threshold() -> f32 {
+        DEFAULT_DIARIZATION_THRESHOLD
+    }
+
     pub fn defaults() -> Self {
         Self::defaults_for_tools_root(&Self::default_tools_root())
     }
@@ -143,6 +179,11 @@ impl Config {
             llm_api_key: None,
             summary_language: DEFAULT_SUMMARY_LANGUAGE.to_string(),
             speaker_name: Self::default_speaker_name(),
+            diarization_enabled: false,
+            diarization_bin: tools.join("diarization").join(DIARIZATION_BIN_NAME),
+            diarization_seg_model: tools.join("models").join(DEFAULT_DIARIZATION_SEG_MODEL),
+            diarization_emb_model: tools.join("models").join(DEFAULT_DIARIZATION_EMB_MODEL),
+            diarization_threshold: DEFAULT_DIARIZATION_THRESHOLD,
         }
     }
 
@@ -283,6 +324,7 @@ pub fn run_setup_wizard(
             PanelLine::normal(format!("  • Vault   : {}", base.vault_dir.display())),
             PanelLine::normal(format!("  • Whisper : {flavor} + {rec_whisper}")),
             PanelLine::normal("  • VAD     : Silero v6.2.0 + FFmpeg"),
+            PanelLine::normal("  • Diarize : ONNX (PyAnnote 3.0 + WeSpeaker)"),
             PanelLine::normal(format!("  • LLM     : Portable Ollama + {rec_ollama}")),
             PanelLine::empty(),
             PanelLine::dim("Fully automatic (~7–10 GB download, 100% offline)."),
@@ -308,14 +350,23 @@ pub fn run_setup_wizard(
         ];
 
         let mode = if let Some(s) = screen.as_deref_mut() {
-            s.select_with_preview("Choose installation mode", &options, 0)?
+            let Some(pick) =
+                s.select_with_preview_cancellable("Choose installation mode", &options, 0)?
+            else {
+                return Ok(None);
+            };
+            pick
         } else {
             let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
-            Select::new()
+            let Some(pick) = Select::new()
                 .with_prompt("Installation mode")
                 .items(&labels)
                 .default(0)
-                .interact()?
+                .interact_opt()?
+            else {
+                return Ok(None);
+            };
+            pick
         };
 
         if mode == 0 {
@@ -323,7 +374,99 @@ pub fn run_setup_wizard(
         }
     }
 
-    run_custom_setup(&base, gpu.as_ref(), screen).map(Some)
+    run_custom_setup(&base, gpu.as_ref(), screen)
+}
+
+fn custom_setup_panel(gpu: Option<&GpuInfo>, steps: &[StepItem], note: &str) -> Vec<PanelLine> {
+    let mut lines = vec![
+        PanelLine::bold("Custom Setup"),
+        PanelLine::dim(gpu_summary_line(gpu)),
+        PanelLine::empty(),
+    ];
+    for step in steps {
+        let line = match step.state {
+            StepState::Done => PanelLine::green(format!("✓ {}", step.label)),
+            StepState::Active => PanelLine::cyan(format!("▶ {}", step.label)),
+            StepState::Skipped => PanelLine::dim(format!("– {}", step.label)),
+            StepState::Pending => PanelLine::dim(format!("· {}", step.label)),
+        };
+        lines.push(line);
+    }
+    lines.push(PanelLine::empty());
+    lines.push(PanelLine::dim(note));
+    lines
+}
+
+fn prompt_text(
+    screen: &mut Option<&mut PinnedScreen>,
+    panel: &[PanelLine],
+    prompt: &str,
+    default_val: Option<&str>,
+    allow_empty: bool,
+) -> Result<Option<String>> {
+    if let Some(s) = screen.as_deref_mut() {
+        return s.input_cancellable(prompt, panel, default_val, allow_empty, false);
+    }
+    let mut inp = Input::<String>::new().with_prompt(prompt);
+    if let Some(def) = default_val {
+        inp = inp.default(def.to_string());
+    } else if allow_empty {
+        inp = inp.allow_empty(true);
+    }
+    Ok(Some(inp.interact_text()?))
+}
+
+fn prompt_secret(
+    screen: &mut Option<&mut PinnedScreen>,
+    panel: &[PanelLine],
+    prompt: &str,
+    allow_empty: bool,
+) -> Result<Option<String>> {
+    if let Some(s) = screen.as_deref_mut() {
+        return s.input_cancellable(prompt, panel, None, allow_empty, true);
+    }
+    Ok(Some(
+        Password::new()
+            .with_prompt(prompt)
+            .allow_empty_password(allow_empty)
+            .interact()?,
+    ))
+}
+
+fn prompt_confirm(
+    screen: &mut Option<&mut PinnedScreen>,
+    panel: &[PanelLine],
+    prompt: &str,
+    default_yes: bool,
+) -> Result<Option<bool>> {
+    if let Some(s) = screen.as_deref_mut() {
+        return s.confirm_cancellable(prompt, panel, default_yes);
+    }
+    Ok(Confirm::new()
+        .with_prompt(prompt)
+        .default(default_yes)
+        .interact_opt()?)
+}
+
+fn prompt_select(
+    screen: &mut Option<&mut PinnedScreen>,
+    panel: &[PanelLine],
+    prompt: &str,
+    items: &[String],
+    default_idx: usize,
+) -> Result<Option<usize>> {
+    if let Some(s) = screen.as_deref_mut() {
+        let options: Vec<SelectOption> = items
+            .iter()
+            .map(|label| SelectOption::new(label.clone(), panel.to_vec()))
+            .collect();
+        return s.select_with_preview_cancellable(prompt, &options, default_idx);
+    }
+    Ok(Select::new()
+        .with_prompt(prompt)
+        .items(items)
+        .default(default_idx)
+        .interact_opt()?)
 }
 
 fn gpu_summary_line(gpu: Option<&GpuInfo>) -> String {
@@ -354,19 +497,18 @@ fn run_express_setup(
         PanelLine::normal(format!("Vault   : {}", base.vault_dir.display())),
         PanelLine::normal(format!("Whisper : {flavor} + {whisper_filename}")),
         PanelLine::normal("VAD     : Silero v6.2.0"),
+        PanelLine::normal("Diarize : ONNX (PyAnnote 3.0 + WeSpeaker)"),
         PanelLine::normal(format!("LLM     : Ollama + {ollama_model}")),
         PanelLine::empty(),
         PanelLine::dim("Downloads ~7–10 GB total on first run."),
     ];
-    if let Some(s) = screen.as_deref_mut() {
-        s.render_panel(&plan_panel);
-    }
-
-    let confirm = Confirm::new()
-        .with_prompt("Start Express installation now?")
-        .default(true)
-        .interact()?;
-    if !confirm {
+    if prompt_confirm(
+        &mut screen,
+        &plan_panel,
+        "Start Express installation now?",
+        true,
+    )? != Some(true)
+    {
         return Ok(None);
     }
 
@@ -375,6 +517,7 @@ fn run_express_setup(
         StepItem::pending(format!("Install whisper.cpp ({flavor})")),
         StepItem::pending("Install FFmpeg (audio archiving)"),
         StepItem::pending(format!("Download {whisper_filename} & VAD")),
+        StepItem::pending("Install ONNX speaker diarization (~62 MB)"),
         StepItem::pending("Install portable Ollama"),
         StepItem::pending(format!("Pull Ollama model ({ollama_model})")),
     ];
@@ -414,10 +557,19 @@ fn run_express_setup(
 
     steps[4].state = StepState::Active;
     render(&steps);
-    let ollama_bin = ensure_ollama_binary(&base.ollama_bin, true)?;
+    let (diarization_bin, diarization_seg_model, diarization_emb_model) = ensure_diarization_tools(
+        &base.diarization_bin,
+        &base.diarization_seg_model,
+        &base.diarization_emb_model,
+    )?;
     steps[4].state = StepState::Done;
 
     steps[5].state = StepState::Active;
+    render(&steps);
+    let ollama_bin = ensure_ollama_binary(&base.ollama_bin, true)?;
+    steps[5].state = StepState::Done;
+
+    steps[6].state = StepState::Active;
     render(&steps);
     let client = OllamaClient::new(DEFAULT_OLLAMA_URL, &ollama_model, ollama_bin.clone());
     client.ensure_running()?;
@@ -425,7 +577,7 @@ fn run_express_setup(
     if !installed.iter().any(|m| m == &ollama_model) {
         client.pull_model(&ollama_model)?;
     }
-    steps[5].state = StepState::Done;
+    steps[6].state = StepState::Done;
     render(&steps);
 
     Ok(Some(Config {
@@ -444,6 +596,11 @@ fn run_express_setup(
         llm_api_key: None,
         summary_language: base.summary_language.clone(),
         speaker_name: base.speaker_name.clone(),
+        diarization_enabled: true,
+        diarization_bin,
+        diarization_seg_model,
+        diarization_emb_model,
+        diarization_threshold: base.diarization_threshold,
     }))
 }
 
@@ -451,7 +608,7 @@ fn run_custom_setup(
     base: &Config,
     gpu: Option<&GpuInfo>,
     mut screen: Option<&mut PinnedScreen>,
-) -> Result<Config> {
+) -> Result<Option<Config>> {
     let mut steps = vec![
         StepItem::pending("Installation & Binaries"),
         StepItem::pending("Vault & Profile"),
@@ -461,37 +618,24 @@ fn run_custom_setup(
 
     let render_custom = |screen: &mut Option<&mut PinnedScreen>, steps: &[StepItem], note: &str| {
         if let Some(s) = screen.as_deref_mut() {
-            let mut lines = vec![
-                PanelLine::bold("Custom Setup"),
-                PanelLine::dim(gpu_summary_line(gpu)),
-                PanelLine::empty(),
-            ];
-            for step in steps {
-                let line = match step.state {
-                    StepState::Done => PanelLine::green(format!("✓ {}", step.label)),
-                    StepState::Active => PanelLine::cyan(format!("▶ {}", step.label)),
-                    StepState::Skipped => PanelLine::dim(format!("– {}", step.label)),
-                    StepState::Pending => PanelLine::dim(format!("· {}", step.label)),
-                };
-                lines.push(line);
-            }
-            lines.push(PanelLine::empty());
-            lines.push(PanelLine::dim(note));
-            s.render_panel(&lines);
+            s.render_panel(&custom_setup_panel(gpu, steps, note));
         }
     };
 
     steps[0].state = StepState::Active;
-    render_custom(
-        &mut screen,
-        &steps,
-        "Choose install folder for tools & models.",
-    );
     let default_tools = Config::default_tools_root();
-    let tools_str: String = Input::new()
-        .with_prompt("Install folder for tools & models (e.g. D:\\tools\\thoth)")
-        .default(default_tools.to_string_lossy().to_string())
-        .interact_text()?;
+    let default_tools_str = default_tools.to_string_lossy().to_string();
+    let panel = custom_setup_panel(gpu, &steps, "Choose install folder for tools & models.");
+    let Some(tools_str) = prompt_text(
+        &mut screen,
+        &panel,
+        "Install folder for tools & models",
+        Some(&default_tools_str),
+        true,
+    )?
+    else {
+        return Ok(None);
+    };
     let trimmed_tools = tools_str.trim();
     let chosen_tools_root = if trimmed_tools.is_empty() {
         default_tools.clone()
@@ -513,6 +657,9 @@ fn run_custom_setup(
         effective_base.whisper_model = rebased.whisper_model;
         effective_base.whisper_vad_model = rebased.whisper_vad_model;
         effective_base.ollama_bin = rebased.ollama_bin;
+        effective_base.diarization_bin = rebased.diarization_bin;
+        effective_base.diarization_seg_model = rebased.diarization_seg_model;
+        effective_base.diarization_emb_model = rebased.diarization_emb_model;
     }
 
     render_custom(&mut screen, &steps, "Checking PATH & Windows Apps...");
@@ -526,47 +673,67 @@ fn run_custom_setup(
     steps[0].state = StepState::Done;
 
     steps[1].state = StepState::Active;
-    render_custom(&mut screen, &steps, "Choose your Obsidian vault & name.");
-    let vault_str: String = Input::new()
-        .with_prompt("Obsidian vault path")
-        .default(base.vault_dir.to_string_lossy().to_string())
-        .interact_text()?;
+    let default_vault_str = base.vault_dir.to_string_lossy().to_string();
+    let panel = custom_setup_panel(gpu, &steps, "Choose your Obsidian vault & name.");
+    let Some(vault_str) = prompt_text(
+        &mut screen,
+        &panel,
+        "Obsidian vault path",
+        Some(&default_vault_str),
+        false,
+    )?
+    else {
+        return Ok(None);
+    };
     let vault_dir = PathBuf::from(vault_str.trim());
 
-    render_custom(&mut screen, &steps, "Your display name in transcripts.");
-    let speaker_name: String = Input::new()
-        .with_prompt("Your display name (microphone track)")
-        .default(base.speaker_name.clone())
-        .interact_text()?;
+    let panel = custom_setup_panel(gpu, &steps, "Your display name in transcripts.");
+    let Some(speaker_name) = prompt_text(
+        &mut screen,
+        &panel,
+        "Your display name (microphone track)",
+        Some(&base.speaker_name),
+        false,
+    )?
+    else {
+        return Ok(None);
+    };
     steps[1].state = StepState::Done;
 
     steps[2].state = StepState::Active;
-    render_custom(&mut screen, &steps, "Choose local Ollama or cloud API.");
-    let provider_items = [
-        "Ollama (local, offline on your GPU)",
-        "DeepSeek API (OpenAI-compatible, cloud)",
-        "OpenAI / Groq / OpenRouter / Custom API",
+    let panel = custom_setup_panel(gpu, &steps, "Choose local Ollama or cloud API.");
+    let provider_items = vec![
+        "Ollama (local, offline on your GPU)".to_string(),
+        "DeepSeek API (OpenAI-compatible, cloud)".to_string(),
+        "OpenAI / Groq / OpenRouter / Custom API".to_string(),
     ];
     let provider_default = match base.llm_provider {
         LlmProvider::Ollama => 0,
         LlmProvider::OpenaiCompatible if base.llm_base_url.contains("deepseek") => 1,
         LlmProvider::OpenaiCompatible => 2,
     };
-    let provider_choice = Select::new()
-        .with_prompt("LLM provider for summaries")
-        .items(&provider_items)
-        .default(provider_default)
-        .interact()?;
+    let Some(provider_choice) = prompt_select(
+        &mut screen,
+        &panel,
+        "LLM provider for summaries",
+        &provider_items,
+        provider_default,
+    )?
+    else {
+        return Ok(None);
+    };
 
-    render_custom(&mut screen, &steps, "Configuring LLM provider...");
-    let llm = match provider_choice {
-        0 => configure_ollama(&effective_base, gpu)?,
+    let llm_panel = custom_setup_panel(gpu, &steps, "Configuring LLM provider...");
+    let llm_opt = match provider_choice {
+        0 => configure_ollama(&effective_base, gpu, &mut screen, &llm_panel)?,
         1 => configure_openai_compat(
             DEFAULT_DEEPSEEK_URL,
             DEFAULT_DEEPSEEK_MODEL,
             "DEEPSEEK_API_KEY",
             effective_base.llm_api_key.as_deref(),
             &effective_base.ollama_bin,
+            &mut screen,
+            &llm_panel,
         )?,
         _ => {
             let default_url = if effective_base.llm_provider == LlmProvider::OpenaiCompatible {
@@ -589,28 +756,83 @@ fn run_custom_setup(
                 default_env,
                 effective_base.llm_api_key.as_deref(),
                 &effective_base.ollama_bin,
+                &mut screen,
+                &llm_panel,
             )?
         }
+    };
+    let Some(llm) = llm_opt else {
+        return Ok(None);
     };
     steps[2].state = StepState::Done;
 
     steps[3].state = StepState::Active;
-    render_custom(&mut screen, &steps, "Choose Whisper model & languages.");
-    let (whisper_model, whisper_vad_model) = configure_whisper_models(&effective_base)?;
+    let whisper_panel = custom_setup_panel(gpu, &steps, "Choose Whisper model & languages.");
+    let Some((whisper_model, whisper_vad_model)) =
+        configure_whisper_models(&effective_base, &mut screen, &whisper_panel)?
+    else {
+        return Ok(None);
+    };
 
-    render_custom(&mut screen, &steps, "Spoken & summary languages.");
-    let whisper_language: String = Input::new()
-        .with_prompt("Spoken language code (e.g. pt, en, auto)")
-        .default(base.whisper_language.clone())
-        .interact_text()?;
+    let lang_panel = custom_setup_panel(gpu, &steps, "Spoken & summary languages.");
+    let Some(whisper_language) = prompt_text(
+        &mut screen,
+        &lang_panel,
+        "Spoken language code (e.g. pt, en, auto)",
+        Some(&base.whisper_language),
+        false,
+    )?
+    else {
+        return Ok(None);
+    };
 
-    let summary_language: String = Input::new()
-        .with_prompt("Summary Markdown language (e.g. pt-BR, en)")
-        .default(base.summary_language.clone())
-        .interact_text()?;
+    let Some(summary_language) = prompt_text(
+        &mut screen,
+        &lang_panel,
+        "Summary Markdown language (e.g. pt-BR, en)",
+        Some(&base.summary_language),
+        false,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    let diarize_panel = custom_setup_panel(
+        gpu,
+        &steps,
+        "Optional: separate remote speakers in group calls (~62 MB ONNX).",
+    );
+    let Some(diarization_enabled) = prompt_confirm(
+        &mut screen,
+        &diarize_panel,
+        "Enable local speaker diarization on call audio?",
+        base.diarization_enabled,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    let (diarization_bin, diarization_seg_model, diarization_emb_model) = if diarization_enabled {
+        render_custom(
+            &mut screen,
+            &steps,
+            "Downloading ONNX diarization runtime & models (~62 MB)...",
+        );
+        ensure_diarization_tools(
+            &effective_base.diarization_bin,
+            &effective_base.diarization_seg_model,
+            &effective_base.diarization_emb_model,
+        )?
+    } else {
+        (
+            effective_base.diarization_bin.clone(),
+            effective_base.diarization_seg_model.clone(),
+            effective_base.diarization_emb_model.clone(),
+        )
+    };
     steps[3].state = StepState::Done;
 
-    Ok(Config {
+    Ok(Some(Config {
         config_version: CURRENT_CONFIG_VERSION,
         vault_dir,
         whisper_bin,
@@ -626,7 +848,12 @@ fn run_custom_setup(
         llm_api_key: llm.api_key,
         summary_language: summary_language.trim().to_string(),
         speaker_name: speaker_name.trim().to_string(),
-    })
+        diarization_enabled,
+        diarization_bin,
+        diarization_seg_model,
+        diarization_emb_model,
+        diarization_threshold: effective_base.diarization_threshold,
+    }))
 }
 
 pub fn whisper_model_download_url(filename: &str) -> Option<String> {
@@ -638,7 +865,11 @@ pub fn whisper_model_download_url(filename: &str) -> Option<String> {
     }
 }
 
-fn configure_whisper_models(base: &Config) -> Result<(PathBuf, Option<PathBuf>)> {
+fn configure_whisper_models(
+    base: &Config,
+    screen: &mut Option<&mut PinnedScreen>,
+    panel: &[PanelLine],
+) -> Result<Option<(PathBuf, Option<PathBuf>)>> {
     let models_dir = base
         .whisper_model
         .parent()
@@ -682,11 +913,16 @@ fn configure_whisper_models(base: &Config) -> Result<(PathBuf, Option<PathBuf>)>
         .position(|(file, _)| *file == current_name)
         .unwrap_or(0);
 
-    let choice = Select::new()
-        .with_prompt("Choose Whisper model for transcription")
-        .items(&labels)
-        .default(default_idx)
-        .interact()?;
+    let Some(choice) = prompt_select(
+        screen,
+        panel,
+        "Choose Whisper model for transcription",
+        &labels,
+        default_idx,
+    )?
+    else {
+        return Ok(None);
+    };
 
     let whisper_model = if choice < presets.len() {
         let filename = presets[choice].0;
@@ -694,22 +930,30 @@ fn configure_whisper_models(base: &Config) -> Result<(PathBuf, Option<PathBuf>)>
         if !path.exists()
             && let Some(url) = whisper_model_download_url(filename)
         {
-            let should_download = Confirm::new()
-                .with_prompt(format!(
-                    "Whisper model '{filename}' was not found locally. Download it now?"
-                ))
-                .default(true)
-                .interact()?;
+            let prompt = format!("Whisper model '{filename}' not found locally. Download now?");
+            let Some(should_download) = prompt_confirm(screen, panel, &prompt, true)? else {
+                return Ok(None);
+            };
             if should_download {
+                if let Some(s) = screen.as_deref_mut() {
+                    s.render_panel(panel);
+                }
                 download_file_with_progress(&url, &path, filename)?;
             }
         }
         path
     } else {
-        let custom: String = Input::new()
-            .with_prompt("Whisper GGML model path")
-            .default(base.whisper_model.to_string_lossy().to_string())
-            .interact_text()?;
+        let default_path = base.whisper_model.to_string_lossy().to_string();
+        let Some(custom) = prompt_text(
+            screen,
+            panel,
+            "Whisper GGML model path",
+            Some(&default_path),
+            false,
+        )?
+        else {
+            return Ok(None);
+        };
         PathBuf::from(custom.trim())
     };
 
@@ -718,30 +962,47 @@ fn configure_whisper_models(base: &Config) -> Result<(PathBuf, Option<PathBuf>)>
         .clone()
         .unwrap_or_else(|| models_dir.join(DEFAULT_WHISPER_VAD_MODEL));
     if !vad_path.exists() {
-        let should_download = Confirm::new()
-            .with_prompt("Silero VAD model (~885 KB, improves sync & cuts silence) was not found. Download it now?")
-            .default(true)
-            .interact()?;
+        let Some(should_download) = prompt_confirm(
+            screen,
+            panel,
+            "Silero VAD (~885 KB, cuts silence) not found. Download now?",
+            true,
+        )?
+        else {
+            return Ok(None);
+        };
         if should_download {
+            if let Some(s) = screen.as_deref_mut() {
+                s.render_panel(panel);
+            }
             download_file_with_progress(SILERO_VAD_HF_URL, &vad_path, DEFAULT_WHISPER_VAD_MODEL)?;
         }
     }
 
-    Ok((whisper_model, Some(vad_path)))
+    Ok(Some((whisper_model, Some(vad_path))))
 }
 
-fn configure_ollama(base: &Config, gpu: Option<&GpuInfo>) -> Result<LlmChoice> {
+fn configure_ollama(
+    base: &Config,
+    gpu: Option<&GpuInfo>,
+    screen: &mut Option<&mut PinnedScreen>,
+    panel: &[PanelLine],
+) -> Result<Option<LlmChoice>> {
     let default_url = if base.llm_provider == LlmProvider::Ollama {
         base.llm_base_url.clone()
     } else {
         DEFAULT_OLLAMA_URL.to_string()
     };
-    let ollama_url: String = Input::new()
-        .with_prompt("Ollama base URL")
-        .default(default_url)
-        .interact_text()?;
+    let Some(ollama_url) =
+        prompt_text(screen, panel, "Ollama base URL", Some(&default_url), false)?
+    else {
+        return Ok(None);
+    };
 
     let ollama_bin = if ollama_url.contains("127.0.0.1") || ollama_url.contains("localhost") {
+        if let Some(s) = screen.as_deref_mut() {
+            s.render_panel(panel);
+        }
         ensure_ollama_binary(&base.ollama_bin, false)?
     } else {
         base.ollama_bin.clone()
@@ -805,17 +1066,29 @@ fn configure_ollama(base: &Config, gpu: Option<&GpuInfo>) -> Result<LlmChoice> {
         })
         .unwrap_or(0);
 
-    let selected = Select::new()
-        .with_prompt("Choose Ollama model for summaries")
-        .items(&choices)
-        .default(default_idx)
-        .interact()?;
+    let Some(selected) = prompt_select(
+        screen,
+        panel,
+        "Choose Ollama model for summaries",
+        &choices,
+        default_idx,
+    )?
+    else {
+        return Ok(None);
+    };
 
     let model = if selected == choices.len() - 1 {
-        Input::new()
-            .with_prompt("Enter Ollama model name (e.g. qwen2.5:14b)")
-            .default(base.llm_model.clone())
-            .interact_text()?
+        let Some(custom) = prompt_text(
+            screen,
+            panel,
+            "Enter Ollama model name (e.g. qwen2.5:14b)",
+            Some(&base.llm_model),
+            false,
+        )?
+        else {
+            return Ok(None);
+        };
+        custom
     } else {
         choices[selected]
             .split_whitespace()
@@ -827,25 +1100,26 @@ fn configure_ollama(base: &Config, gpu: Option<&GpuInfo>) -> Result<LlmChoice> {
     if let Ok(installed_list) = installed_result
         && !installed_list.iter().any(|m| m == &model)
     {
-        let should_pull = Confirm::new()
-            .with_prompt(format!(
-                "Model '{model}' is not installed yet. Pull it now via `ollama pull`?"
-            ))
-            .default(true)
-            .interact()?;
+        let prompt = format!("Model '{model}' is not installed yet. Pull via `ollama pull`?");
+        let Some(should_pull) = prompt_confirm(screen, panel, &prompt, true)? else {
+            return Ok(None);
+        };
         if should_pull {
+            if let Some(s) = screen.as_deref_mut() {
+                s.render_panel(panel);
+            }
             client.pull_model(&model)?;
         }
     }
 
-    Ok(LlmChoice {
+    Ok(Some(LlmChoice {
         provider: LlmProvider::Ollama,
         base_url: ollama_url.trim().trim_end_matches('/').to_string(),
         model,
         api_key_env: None,
         api_key: None,
         ollama_bin,
-    })
+    }))
 }
 
 fn configure_openai_compat(
@@ -854,32 +1128,49 @@ fn configure_openai_compat(
     default_env: &str,
     existing_key: Option<&str>,
     ollama_bin: &Path,
-) -> Result<LlmChoice> {
-    let base_url: String = Input::new()
-        .with_prompt("API base URL (OpenAI-compatible)")
-        .default(default_url.to_string())
-        .interact_text()?;
+    screen: &mut Option<&mut PinnedScreen>,
+    panel: &[PanelLine],
+) -> Result<Option<LlmChoice>> {
+    let Some(base_url) = prompt_text(
+        screen,
+        panel,
+        "API base URL (OpenAI-compatible)",
+        Some(default_url),
+        false,
+    )?
+    else {
+        return Ok(None);
+    };
 
-    let model: String = Input::new()
-        .with_prompt("Model name")
-        .default(default_model.to_string())
-        .interact_text()?;
+    let Some(model) = prompt_text(screen, panel, "Model name", Some(default_model), false)? else {
+        return Ok(None);
+    };
 
-    let auth_options = [
-        "Paste API key now (saved in local config.toml, outside the vault)",
-        "Read API key from an environment variable (e.g. DEEPSEEK_API_KEY)",
+    let auth_options = vec![
+        "Paste API key now (saved in local config.toml, outside the vault)".to_string(),
+        "Read API key from an environment variable (e.g. DEEPSEEK_API_KEY)".to_string(),
     ];
-    let auth_choice = Select::new()
-        .with_prompt("How should thoth authenticate with this API?")
-        .items(&auth_options)
-        .default(0)
-        .interact()?;
+    let Some(auth_choice) = prompt_select(
+        screen,
+        panel,
+        "How should thoth authenticate with this API?",
+        &auth_options,
+        0,
+    )?
+    else {
+        return Ok(None);
+    };
 
     let (api_key_env, api_key) = if auth_choice == 0 {
-        let entered = Password::new()
-            .with_prompt("Enter API key (input hidden)")
-            .allow_empty_password(existing_key.is_some())
-            .interact()?;
+        let Some(entered) = prompt_secret(
+            screen,
+            panel,
+            "Enter API key (input hidden)",
+            existing_key.is_some(),
+        )?
+        else {
+            return Ok(None);
+        };
         let key = if entered.is_empty() {
             existing_key.map(ToString::to_string)
         } else {
@@ -887,21 +1178,27 @@ fn configure_openai_compat(
         };
         (Some(default_env.to_string()), key)
     } else {
-        let key_env: String = Input::new()
-            .with_prompt("Environment variable name (e.g. DEEPSEEK_API_KEY)")
-            .default(default_env.to_string())
-            .interact_text()?;
+        let Some(key_env) = prompt_text(
+            screen,
+            panel,
+            "Environment variable name (e.g. DEEPSEEK_API_KEY)",
+            Some(default_env),
+            false,
+        )?
+        else {
+            return Ok(None);
+        };
         (Some(key_env.trim().to_string()), None)
     };
 
-    Ok(LlmChoice {
+    Ok(Some(LlmChoice {
         provider: LlmProvider::OpenaiCompatible,
         base_url: base_url.trim().trim_end_matches('/').to_string(),
         model: model.trim().to_string(),
         api_key_env,
         api_key,
         ollama_bin: ollama_bin.to_path_buf(),
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -1000,5 +1297,47 @@ mod tests {
             cfg.whisper_vad_model,
             Some(custom_root.join("models").join(DEFAULT_WHISPER_VAD_MODEL))
         );
+        assert!(!cfg.diarization_enabled);
+        assert_eq!(
+            cfg.diarization_bin,
+            custom_root.join("diarization").join(DIARIZATION_BIN_NAME)
+        );
+        assert_eq!(
+            cfg.diarization_seg_model,
+            custom_root
+                .join("models")
+                .join(DEFAULT_DIARIZATION_SEG_MODEL)
+        );
+        assert_eq!(
+            cfg.diarization_emb_model,
+            custom_root
+                .join("models")
+                .join(DEFAULT_DIARIZATION_EMB_MODEL)
+        );
+    }
+
+    #[test]
+    fn loads_legacy_config_without_diarization_fields_using_safe_defaults() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let legacy_toml = r#"
+vault_dir = "D:\\vault"
+whisper_bin = "D:\\tools\\whisper-cli.exe"
+whisper_model = "D:\\tools\\ggml-large-v3.bin"
+whisper_language = "pt"
+ffmpeg_bin = "D:\\tools\\ffmpeg.exe"
+llm_base_url = "http://127.0.0.1:11434"
+llm_model = "qwen2.5:7b"
+summary_language = "pt-BR"
+speaker_name = "Rafael"
+"#;
+        fs::write(&path, legacy_toml).expect("write legacy config");
+
+        let loaded = Config::load(&path)
+            .expect("load legacy")
+            .expect("config present");
+
+        assert!(!loaded.diarization_enabled);
+        assert!((loaded.diarization_threshold - DEFAULT_DIARIZATION_THRESHOLD).abs() < 1e-6);
     }
 }

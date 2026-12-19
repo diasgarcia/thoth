@@ -37,6 +37,18 @@ const FFMPEG_BTBN_RELEASES_API: &str =
     "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest";
 const FFMPEG_ESSENTIALS_FALLBACK_URL: &str =
     "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
+const SHERPA_ONNX_LATEST_RELEASE_WEB: &str =
+    "https://github.com/k2-fsa/sherpa-onnx/releases/latest";
+const SHERPA_ONNX_DOWNLOAD_BASE: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download";
+const SHERPA_ONNX_FALLBACK_TAG: &str = "v2.0.4";
+const PYANNOTE_SEG_ARCHIVE_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2";
+const WESPEAKER_EMB_MODEL_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx";
+
+pub const DIARIZATION_BIN_NAME: &str = if cfg!(windows) {
+    "sherpa-onnx-offline-speaker-diarization.exe"
+} else {
+    "sherpa-onnx-offline-speaker-diarization"
+};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReleaseAsset {
@@ -438,6 +450,163 @@ pub fn ensure_ollama_binary(target_bin: &Path, auto_confirm: bool) -> Result<Pat
     Ok(final_bin)
 }
 
+pub fn extract_release_tag_from_url(url: &str) -> Option<String> {
+    let (_, after) = url.split_once("/releases/tag/")?;
+    let tag = after.split(['/', '?', '#']).next()?.trim();
+    if tag.is_empty() {
+        return None;
+    }
+    Some(tag.to_string())
+}
+
+pub fn sherpa_onnx_windows_archive_name(tag: &str) -> String {
+    format!("sherpa-onnx-{tag}-win-x64-shared-MT-Release-no-tts.tar.bz2")
+}
+
+fn resolve_sherpa_onnx_latest_tag() -> String {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(10))
+        .redirects(0)
+        .build();
+    let Ok(resp) = agent
+        .head(SHERPA_ONNX_LATEST_RELEASE_WEB)
+        .set("User-Agent", "thoth-cli")
+        .call()
+    else {
+        return SHERPA_ONNX_FALLBACK_TAG.to_string();
+    };
+    let target = resp.header("location").unwrap_or_else(|| resp.get_url());
+    extract_release_tag_from_url(target).unwrap_or_else(|| SHERPA_ONNX_FALLBACK_TAG.to_string())
+}
+
+pub fn extract_tar_reader_matching<R, F>(reader: R, mut filter: F) -> Result<usize>
+where
+    R: Read,
+    F: FnMut(&Path) -> Option<PathBuf>,
+{
+    let mut archive = tar::Archive::new(reader);
+    let mut extracted = 0usize;
+
+    for entry in archive.entries().context("failed reading tar entries")? {
+        let mut entry = entry.context("corrupted tar entry")?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry
+            .path()
+            .context("invalid path in tar archive")?
+            .into_owned();
+        let Some(dest_path) = filter(&path) else {
+            continue;
+        };
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out = File::create(&dest_path)
+            .with_context(|| format!("failed to create {}", dest_path.display()))?;
+        io::copy(&mut entry, &mut out)?;
+        extracted += 1;
+    }
+
+    Ok(extracted)
+}
+
+pub fn extract_tar_bz2_matching<F>(archive_path: &Path, filter: F) -> Result<usize>
+where
+    F: FnMut(&Path) -> Option<PathBuf>,
+{
+    let file = File::open(archive_path)
+        .with_context(|| format!("failed to open archive {}", archive_path.display()))?;
+    let decoder = bzip2_rs::DecoderReader::new(file);
+    extract_tar_reader_matching(decoder, filter)
+}
+
+pub fn ensure_diarization_tools(
+    target_bin: &Path,
+    seg_model: &Path,
+    emb_model: &Path,
+) -> Result<(PathBuf, PathBuf, PathBuf)> {
+    if !target_bin.is_file() {
+        let dest_dir = target_bin
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        fs::create_dir_all(&dest_dir)?;
+
+        let tag = resolve_sherpa_onnx_latest_tag();
+        let archive_name = sherpa_onnx_windows_archive_name(&tag);
+        let url = format!("{SHERPA_ONNX_DOWNLOAD_BASE}/{tag}/{archive_name}");
+        let archive_path = dest_dir.join(".sherpa-onnx-download.tar.bz2");
+
+        download_file_with_progress(&url, &archive_path, &archive_name)?;
+        let extract_res = extract_tar_bz2_matching(&archive_path, |entry_path| {
+            let name = entry_path.file_name()?.to_str()?;
+            if name.eq_ignore_ascii_case(DIARIZATION_BIN_NAME) {
+                Some(target_bin.to_path_buf())
+            } else if name.to_lowercase().ends_with(".dll") {
+                Some(dest_dir.join(name))
+            } else {
+                None
+            }
+        });
+        let _ = fs::remove_file(&archive_path);
+        extract_res?;
+
+        if !target_bin.is_file() {
+            bail!(
+                "downloaded {archive_name} but {DIARIZATION_BIN_NAME} was not found inside the archive"
+            );
+        }
+    }
+
+    if !seg_model.is_file() {
+        let models_dir = seg_model
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        fs::create_dir_all(&models_dir)?;
+
+        let archive_path = models_dir.join(".pyannote-seg-download.tar.bz2");
+        download_file_with_progress(
+            PYANNOTE_SEG_ARCHIVE_URL,
+            &archive_path,
+            "pyannote-segmentation-3.0.tar.bz2",
+        )?;
+        let extract_res = extract_tar_bz2_matching(&archive_path, |entry_path| {
+            let name = entry_path.file_name()?.to_str()?;
+            if name.eq_ignore_ascii_case("model.onnx") {
+                Some(seg_model.to_path_buf())
+            } else {
+                None
+            }
+        });
+        let _ = fs::remove_file(&archive_path);
+        extract_res?;
+
+        if !seg_model.is_file() {
+            bail!("downloaded PyAnnote segmentation archive but model.onnx was not found");
+        }
+    }
+
+    if !emb_model.is_file() {
+        if let Some(parent) = emb_model.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        download_file_with_progress(
+            WESPEAKER_EMB_MODEL_URL,
+            emb_model,
+            "wespeaker-resnet34-lm.onnx",
+        )?;
+    }
+
+    Ok((
+        target_bin.to_path_buf(),
+        seg_model.to_path_buf(),
+        emb_model.to_path_buf(),
+    ))
+}
+
 pub fn ensure_installed_in_user_path(tools_root: &Path, auto_confirm: bool) -> Result<()> {
     #[cfg(not(windows))]
     {
@@ -638,6 +807,68 @@ fn add_dir_to_windows_user_path(dir: &Path, existing_user_path: &str) -> Result<
 }
 
 #[cfg(windows)]
+pub fn windows_start_menu_shortcut_path() -> Option<PathBuf> {
+    let appdata = dirs::config_dir()?;
+    Some(
+        appdata
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join("Thoth.lnk"),
+    )
+}
+
+#[cfg(windows)]
+pub fn create_windows_start_menu_shortcut(install_bin: &Path) -> Result<PathBuf> {
+    let shortcut = windows_start_menu_shortcut_path()
+        .context("could not resolve Windows Start Menu Programs directory")?;
+    if let Some(parent) = shortcut.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let work_dir = install_bin
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let icon_loc = format!("{},0", install_bin.display());
+    let script = concat!(
+        "$ws = New-Object -ComObject WScript.Shell; ",
+        "$sc = $ws.CreateShortcut($env:THOTH_LNK_PATH); ",
+        "$sc.TargetPath = $env:THOTH_LNK_TARGET; ",
+        "$sc.WorkingDirectory = $env:THOTH_LNK_WORKDIR; ",
+        "$sc.IconLocation = $env:THOTH_LNK_ICON; ",
+        "$sc.Description = 'Thoth'; ",
+        "$sc.Save()"
+    );
+
+    let status = Command::new("powershell")
+        .args(["-NoProfile", "-Command", script])
+        .env("THOTH_LNK_PATH", shortcut.as_os_str())
+        .env("THOTH_LNK_TARGET", install_bin.as_os_str())
+        .env("THOTH_LNK_WORKDIR", work_dir.as_os_str())
+        .env("THOTH_LNK_ICON", &icon_loc)
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .context("failed to create Windows Start Menu shortcut")?;
+    if !status.success() {
+        bail!("PowerShell exited with {status} while creating Start Menu shortcut");
+    }
+    Ok(shortcut)
+}
+
+#[cfg(windows)]
+pub fn remove_windows_start_menu_shortcut() -> bool {
+    let Some(shortcut) = windows_start_menu_shortcut_path() else {
+        return false;
+    };
+    if !shortcut.exists() {
+        return false;
+    }
+    fs::remove_file(shortcut).is_ok()
+}
+
+#[cfg(windows)]
 pub fn register_windows_uninstaller(tools_root: &Path, install_bin: &Path) -> Result<()> {
     register_windows_uninstaller_with_version(tools_root, install_bin, env!("CARGO_PKG_VERSION"))
 }
@@ -677,23 +908,36 @@ pub fn register_windows_uninstaller_with_version(
     if !status.success() {
         bail!("PowerShell exited with {status} while writing Uninstall registry entry");
     }
+    let _ = create_windows_start_menu_shortcut(install_bin);
     Ok(())
 }
 
 #[cfg(windows)]
 pub fn has_windows_uninstaller_registration() -> bool {
+    let shortcut_exists = windows_start_menu_shortcut_path().is_some_and(|p| p.exists());
     let script = format!("if (Test-Path '{UNINSTALL_REG_PATH}') {{ exit 0 }} else {{ exit 1 }}");
-    Command::new("powershell")
+    let reg_exists = Command::new("powershell")
         .args(["-NoProfile", "-Command", &script])
         .creation_flags(CREATE_NO_WINDOW)
         .status()
-        .is_ok_and(|s| s.success())
+        .is_ok_and(|s| s.success());
+    reg_exists || shortcut_exists
 }
 
 #[cfg(windows)]
 pub fn unregister_windows_uninstaller() -> Result<bool> {
-    if !has_windows_uninstaller_registration() {
-        return Ok(false);
+    let removed_shortcut = remove_windows_start_menu_shortcut();
+    let reg_exists = {
+        let script =
+            format!("if (Test-Path '{UNINSTALL_REG_PATH}') {{ exit 0 }} else {{ exit 1 }}");
+        Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    if !reg_exists {
+        return Ok(removed_shortcut);
     }
     let script =
         format!("Remove-Item -Path '{UNINSTALL_REG_PATH}' -Recurse -Force -ErrorAction Stop");
@@ -1119,5 +1363,68 @@ mod tests {
 
         assert_eq!(installed, exe);
         assert_eq!(bytes, b"existing-binary");
+    }
+
+    #[test]
+    fn builds_sherpa_onnx_windows_archive_name_from_release_tag() {
+        let url = "https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.4";
+
+        let tag = extract_release_tag_from_url(url);
+        let archive = tag.as_deref().map(sherpa_onnx_windows_archive_name);
+
+        assert_eq!(tag.as_deref(), Some("v2.0.4"));
+        assert_eq!(
+            archive.as_deref(),
+            Some("sherpa-onnx-v2.0.4-win-x64-shared-MT-Release-no-tts.tar.bz2")
+        );
+    }
+
+    #[test]
+    fn extracts_only_diarization_exe_and_dlls_from_tar_stream() {
+        let dir = tempdir().expect("tempdir");
+        let dest = dir.path().join("diarization");
+        let target_bin = dest.join(DIARIZATION_BIN_NAME);
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let files: &[(&str, &[u8])] = &[
+                (
+                    &format!("sherpa/bin/{DIARIZATION_BIN_NAME}"),
+                    b"fake-diarizer",
+                ),
+                ("sherpa/bin/onnxruntime.dll", b"fake-ort-dll"),
+                ("sherpa/bin/other-unused-tool.exe", b"ignore-me"),
+            ];
+            for (path, data) in files {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, path, *data)
+                    .expect("append tar entry");
+            }
+            builder.finish().expect("finish tar");
+        }
+
+        let count = extract_tar_reader_matching(tar_bytes.as_slice(), |entry| {
+            let name = entry.file_name()?.to_str()?;
+            if name.eq_ignore_ascii_case(DIARIZATION_BIN_NAME) {
+                Some(target_bin.clone())
+            } else if name.to_lowercase().ends_with(".dll") {
+                Some(dest.join(name))
+            } else {
+                None
+            }
+        })
+        .expect("extract tar");
+
+        assert_eq!(count, 2);
+        assert_eq!(fs::read(&target_bin).expect("read bin"), b"fake-diarizer");
+        assert_eq!(
+            fs::read(dest.join("onnxruntime.dll")).expect("read dll"),
+            b"fake-ort-dll"
+        );
+        assert!(!dest.join("other-unused-tool.exe").exists());
     }
 }
