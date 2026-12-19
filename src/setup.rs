@@ -27,14 +27,16 @@ unsafe extern "system" {
     fn GetConsoleProcessList(lpdw_process_list: *mut u32, dw_process_count: u32) -> u32;
 }
 
+const WHISPER_REPO: &str = "ggml-org/whisper.cpp";
+const WHISPER_RELEASES_ATOM: &str = "https://github.com/ggml-org/whisper.cpp/releases.atom";
 const WHISPER_RELEASES_API: &str =
     "https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=10";
+const WHISPER_FALLBACK_TAG: &str = "b5907";
+const OLLAMA_LATEST_RELEASE_WEB: &str = "https://github.com/ollama/ollama/releases/latest";
 const OLLAMA_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/ollama/ollama/releases/latest";
-const FFMPEG_GYAN_RELEASES_API: &str =
-    "https://api.github.com/repos/GyanD/codexffmpeg/releases/latest";
-const FFMPEG_BTBN_RELEASES_API: &str =
-    "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest";
+const FFMPEG_GYAN_LATEST_WEB: &str = "https://github.com/GyanD/codexffmpeg/releases/latest";
+const FFMPEG_BTBN_DIRECT_URL: &str = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
 const FFMPEG_ESSENTIALS_FALLBACK_URL: &str =
     "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
 const SHERPA_ONNX_LATEST_RELEASE_WEB: &str =
@@ -302,11 +304,7 @@ pub fn ensure_whisper_binary(
         }
     }
 
-    let releases: Vec<GithubRelease> = fetch_github_json(WHISPER_RELEASES_API)?;
-    let asset = releases
-        .iter()
-        .find_map(|rel| select_whisper_asset(&rel.assets, has_nvidia_gpu))
-        .context("could not find a Windows x64 whisper.cpp asset in recent GitHub releases")?;
+    let asset = resolve_whisper_asset(has_nvidia_gpu);
 
     let dest_dir = target_bin
         .parent()
@@ -368,24 +366,24 @@ pub fn ensure_ffmpeg_binary(target_bin: &Path, auto_confirm: bool) -> Result<Pat
 fn download_ffmpeg_archive_with_fallback(zip_path: &Path) -> Result<()> {
     let mut errors: Vec<String> = Vec::new();
 
-    for api_url in [FFMPEG_GYAN_RELEASES_API, FFMPEG_BTBN_RELEASES_API] {
-        match fetch_github_json::<GithubRelease>(api_url) {
-            Ok(release) => {
-                if let Some(asset) = select_ffmpeg_asset(&release.assets) {
-                    match download_file_with_progress(
-                        &asset.browser_download_url,
-                        zip_path,
-                        &asset.name,
-                    ) {
-                        Ok(()) => return Ok(()),
-                        Err(err) => errors.push(format!("{}: {err:#}", asset.name)),
-                    }
-                } else {
-                    errors.push(format!("no compatible Windows zip asset in {api_url}"));
-                }
-            }
-            Err(err) => errors.push(format!("{api_url}: {err:#}")),
+    if let Some(tag) = resolve_github_latest_tag(FFMPEG_GYAN_LATEST_WEB) {
+        let name = format!("ffmpeg-{tag}-essentials_build.zip");
+        let url = format!("https://github.com/GyanD/codexffmpeg/releases/download/{tag}/{name}");
+        match download_file_with_progress(&url, zip_path, &name) {
+            Ok(()) => return Ok(()),
+            Err(err) => errors.push(format!("{name}: {err:#}")),
         }
+    } else {
+        errors.push("could not resolve latest GyanD/codexffmpeg release tag".to_string());
+    }
+
+    match download_file_with_progress(
+        FFMPEG_BTBN_DIRECT_URL,
+        zip_path,
+        "ffmpeg-master-latest-win64-gpl.zip",
+    ) {
+        Ok(()) => return Ok(()),
+        Err(err) => errors.push(format!("BtbN/FFmpeg-Builds: {err:#}")),
     }
 
     match download_file_with_progress(
@@ -424,9 +422,19 @@ pub fn ensure_ollama_binary(target_bin: &Path, auto_confirm: bool) -> Result<Pat
         }
     }
 
-    let release: GithubRelease = fetch_github_json(OLLAMA_LATEST_RELEASE_API)?;
-    let asset = select_ollama_asset(&release.assets)
-        .context("could not find ollama-windows-amd64.zip in latest Ollama GitHub release")?;
+    let asset = if let Some(tag) = resolve_github_latest_tag(OLLAMA_LATEST_RELEASE_WEB) {
+        ReleaseAsset {
+            name: "ollama-windows-amd64.zip".to_string(),
+            browser_download_url: format!(
+                "https://github.com/ollama/ollama/releases/download/{tag}/ollama-windows-amd64.zip"
+            ),
+        }
+    } else {
+        let release: GithubRelease = fetch_github_json(OLLAMA_LATEST_RELEASE_API)?;
+        select_ollama_asset(&release.assets)
+            .context("could not find ollama-windows-amd64.zip in latest Ollama GitHub release")?
+            .clone()
+    };
 
     let dest_dir = target_bin
         .parent()
@@ -463,21 +471,121 @@ pub fn sherpa_onnx_windows_archive_name(tag: &str) -> String {
     format!("sherpa-onnx-{tag}-win-x64-shared-MT-Release-no-tts.tar.bz2")
 }
 
-fn resolve_sherpa_onnx_latest_tag() -> String {
+fn resolve_github_latest_tag(latest_web_url: &str) -> Option<String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(10))
         .redirects(0)
         .build();
-    let Ok(resp) = agent
-        .head(SHERPA_ONNX_LATEST_RELEASE_WEB)
+    let resp = agent
+        .head(latest_web_url)
         .set("User-Agent", "thoth-cli")
         .call()
-    else {
-        return SHERPA_ONNX_FALLBACK_TAG.to_string();
-    };
+        .ok()?;
     let target = resp.header("location").unwrap_or_else(|| resp.get_url());
-    extract_release_tag_from_url(target).unwrap_or_else(|| SHERPA_ONNX_FALLBACK_TAG.to_string())
+    extract_release_tag_from_url(target)
+}
+
+fn fetch_text_url(url: &str) -> Result<String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(30))
+        .build();
+    let resp = agent
+        .get(url)
+        .set("User-Agent", "thoth-cli")
+        .call()
+        .with_context(|| format!("HTTP GET failed for {url}"))?;
+    resp.into_string()
+        .with_context(|| format!("failed reading response body from {url}"))
+}
+
+pub fn parse_release_tags_from_atom(atom_xml: &str, repo: &str) -> Vec<String> {
+    let needle = format!("href=\"https://github.com/{repo}/releases/tag/");
+    let mut tags = Vec::new();
+    let mut rest = atom_xml;
+    while let Some((_, after)) = rest.split_once(&needle) {
+        if let Some((tag, tail)) = after.split_once('"') {
+            let clean = tag.trim();
+            if !clean.is_empty()
+                && !clean.contains(['/', '&', '<', '>'])
+                && !tags.iter().any(|t| t == clean)
+            {
+                tags.push(clean.to_string());
+            }
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    tags
+}
+
+pub fn parse_download_assets_from_expanded_html(html: &str, repo: &str) -> Vec<ReleaseAsset> {
+    let needle = format!("href=\"/{repo}/releases/download/");
+    let mut assets = Vec::new();
+    let mut rest = html;
+    while let Some((_, after)) = rest.split_once(&needle) {
+        if let Some((rel, tail)) = after.split_once('"') {
+            if let Some((_, file_name)) = rel.rsplit_once('/')
+                && !file_name.is_empty()
+                && !assets.iter().any(|a: &ReleaseAsset| a.name == file_name)
+            {
+                assets.push(ReleaseAsset {
+                    name: file_name.to_string(),
+                    browser_download_url: format!(
+                        "https://github.com/{repo}/releases/download/{rel}"
+                    ),
+                });
+            }
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    assets
+}
+
+fn resolve_whisper_asset(has_nvidia_gpu: bool) -> ReleaseAsset {
+    if let Ok(atom) = fetch_text_url(WHISPER_RELEASES_ATOM) {
+        for tag in parse_release_tags_from_atom(&atom, WHISPER_REPO)
+            .into_iter()
+            .take(6)
+        {
+            let url = format!("https://github.com/{WHISPER_REPO}/releases/expanded_assets/{tag}");
+            if let Ok(html) = fetch_text_url(&url) {
+                let assets = parse_download_assets_from_expanded_html(&html, WHISPER_REPO);
+                if let Some(asset) = select_whisper_asset(&assets, has_nvidia_gpu) {
+                    return asset.clone();
+                }
+            }
+        }
+    }
+
+    if let Ok(releases) = fetch_github_json::<Vec<GithubRelease>>(WHISPER_RELEASES_API)
+        && let Some(asset) = releases
+            .iter()
+            .find_map(|rel| select_whisper_asset(&rel.assets, has_nvidia_gpu))
+    {
+        return asset.clone();
+    }
+
+    let name = if has_nvidia_gpu {
+        "whisper-bin-win-cuda-12.4.0-x64.zip"
+    } else {
+        "whisper-bin-x64.zip"
+    };
+    ReleaseAsset {
+        name: name.to_string(),
+        browser_download_url: format!(
+            "https://github.com/{WHISPER_REPO}/releases/download/{WHISPER_FALLBACK_TAG}/{name}"
+        ),
+    }
+}
+
+fn resolve_sherpa_onnx_latest_tag() -> String {
+    resolve_github_latest_tag(SHERPA_ONNX_LATEST_RELEASE_WEB)
+        .unwrap_or_else(|| SHERPA_ONNX_FALLBACK_TAG.to_string())
 }
 
 pub fn extract_tar_reader_matching<R, F>(reader: R, mut filter: F) -> Result<usize>
@@ -1434,5 +1542,45 @@ mod tests {
             b"fake-ort-dll"
         );
         assert!(!dest.join("other-unused-tool.exe").exists());
+    }
+
+    #[test]
+    fn parses_release_tags_from_github_atom_feed_ignoring_changelog_links() {
+        let xml = r#"
+<feed>
+  <entry>
+    <link rel="alternate" href="https://github.com/ggml-org/whisper.cpp/releases/tag/v1.9.6"/>
+    <content>&lt;a href=&quot;https://github.com/ggml-org/whisper.cpp/releases/tag/ignored&quot;&gt;</content>
+  </entry>
+  <entry>
+    <link rel="alternate" href="https://github.com/ggml-org/whisper.cpp/releases/tag/b5907"/>
+  </entry>
+</feed>
+"#;
+
+        let tags = parse_release_tags_from_atom(xml, WHISPER_REPO);
+
+        assert_eq!(tags, vec!["v1.9.6".to_string(), "b5907".to_string()]);
+    }
+
+    #[test]
+    fn parses_download_assets_from_github_expanded_assets_html() {
+        let html = r#"
+<ul>
+  <li><a href="/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-win-cuda-12.4.0-x64.zip">cuda</a></li>
+  <li><a href="/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip">cpu</a></li>
+</ul>
+"#;
+
+        let assets = parse_download_assets_from_expanded_html(html, WHISPER_REPO);
+        let cuda_pick = select_whisper_asset(&assets, true);
+
+        assert_eq!(assets.len(), 2);
+        assert_eq!(
+            cuda_pick.map(|a| a.browser_download_url.as_str()),
+            Some(
+                "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-win-cuda-12.4.0-x64.zip"
+            )
+        );
     }
 }
