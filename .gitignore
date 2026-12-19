@@ -1,0 +1,5 @@
+/target
+*.wav
+*.ogg
+.DS_Store
+Thumbs.db
