@@ -125,6 +125,9 @@ pub fn build_prompt(req: &SummaryRequest<'_>) -> String {
     prompt.push_str(
         "You are an expert technical note-taker producing Obsidian Markdown summaries from call transcripts.\n",
     );
+    prompt.push_str(
+        "Preserve speaker attribution in key_points, decisions, and action_items. If remote participants appear as generic labels (Speaker 1, Speaker 2, ...), replace a label with a participant's real name ONLY when they are clearly introduced or addressed in the transcript; otherwise keep the Speaker N label.\n",
+    );
     prompt.push_str(&format!(
         "Write all prose fields (title, overview, key_points, decisions, action_items, new_tags descriptions) in {}.\n",
         req.summary_language

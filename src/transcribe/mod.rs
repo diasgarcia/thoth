@@ -1,3 +1,4 @@
+pub mod diarize;
 pub mod whisper;
 
 use std::path::Path;

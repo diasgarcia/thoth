@@ -5,7 +5,6 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::Result;
-use dialoguer::{Confirm, Select};
 
 use crate::config::Config;
 use crate::setup::{
@@ -365,19 +364,23 @@ fn prompt_uninstall_plan(
         SelectOption::new("Cancel", cancel_preview),
     ];
 
-    let choice = screen.select_with_preview("Uninstall mode", &options, 0)?;
+    let Some(choice) = screen.select_with_preview_cancellable("Uninstall mode", &options, 0)?
+    else {
+        return Ok(None);
+    };
 
     match choice {
         0 => {
-            screen.render_panel(&inventory_panel_lines(inv));
+            let inv_lines = inventory_panel_lines(inv);
             let vault_action = if inv.vault_exists && inv.has_vault_internals {
-                let clean_cache = Confirm::new()
-                    .with_prompt(format!(
-                        "Also delete vault .audio/.queue/index ({})? Markdown notes stay safe.",
-                        format_bytes(inv.vault_internal_bytes)
-                    ))
-                    .default(false)
-                    .interact()?;
+                let prompt = format!(
+                    "Also delete vault .audio/.queue/index ({})? Markdown notes stay safe.",
+                    format_bytes(inv.vault_internal_bytes)
+                );
+                let Some(clean_cache) = screen.confirm_cancellable(&prompt, &inv_lines, false)?
+                else {
+                    return Ok(None);
+                };
                 if clean_cache {
                     VaultAction::CleanThothDataOnly
                 } else {
@@ -388,11 +391,11 @@ fn prompt_uninstall_plan(
             };
 
             let remove_thoth_home_env = if let Some(ref val) = inv.thoth_home_env {
-                screen.render_panel(&inventory_panel_lines(inv));
-                Confirm::new()
-                    .with_prompt(format!("Also unset THOTH_HOME ('{val}')?"))
-                    .default(false)
-                    .interact()?
+                let prompt = format!("Also unset THOTH_HOME ('{val}')?");
+                let Some(unset) = screen.confirm_cancellable(&prompt, &inv_lines, false)? else {
+                    return Ok(None);
+                };
+                unset
             } else {
                 false
             };
@@ -409,7 +412,7 @@ fn prompt_uninstall_plan(
         }
         1 => {
             if inv.vault_exists {
-                screen.render_panel(&[
+                let warn_panel = [
                     PanelLine::red("WARNING: Full wipe selected"),
                     PanelLine::empty(),
                     PanelLine::normal(format!(
@@ -417,12 +420,13 @@ fn prompt_uninstall_plan(
                         inv.vault_notes_count
                     )),
                     PanelLine::normal(format!("in {}", inv.vault_dir.display())),
-                ]);
-                let confirm_wipe = Confirm::new()
-                    .with_prompt("Permanently delete ALL Obsidian notes too?")
-                    .default(false)
-                    .interact()?;
-                if !confirm_wipe {
+                ];
+                if screen.confirm_cancellable(
+                    "Permanently delete ALL Obsidian notes too?",
+                    &warn_panel,
+                    false,
+                )? != Some(true)
+                {
                     return Ok(None);
                 }
             }
@@ -453,105 +457,123 @@ fn prompt_custom_plan(
     let inv_lines = inventory_panel_lines(inv);
 
     let remove_tools = if inv.tools_exists {
-        screen.render_panel(&inv_lines);
-        Confirm::new()
-            .with_prompt(format!(
-                "Remove tools & models ({})?",
-                format_bytes(inv.tools_bytes)
-            ))
-            .default(true)
-            .interact()?
+        let prompt = format!("Remove tools & models ({})?", format_bytes(inv.tools_bytes));
+        let Some(v) = screen.confirm_cancellable(&prompt, &inv_lines, true)? else {
+            return Ok(None);
+        };
+        v
     } else {
         false
     };
 
     let remove_extra_binaries = if !inv.extra_binaries.is_empty() {
-        screen.render_panel(&inv_lines);
-        Confirm::new()
-            .with_prompt("Remove extra thoth binary on PATH?")
-            .default(true)
-            .interact()?
+        let Some(v) =
+            screen.confirm_cancellable("Remove extra thoth binary on PATH?", &inv_lines, true)?
+        else {
+            return Ok(None);
+        };
+        v
     } else {
         false
     };
 
     let remove_config = if inv.config_exists {
-        screen.render_panel(&inv_lines);
-        Confirm::new()
-            .with_prompt("Remove configuration directory (config.toml)?")
-            .default(true)
-            .interact()?
+        let Some(v) = screen.confirm_cancellable(
+            "Remove configuration directory (config.toml)?",
+            &inv_lines,
+            true,
+        )?
+        else {
+            return Ok(None);
+        };
+        v
     } else {
         false
     };
 
     let remove_path = if !inv.matching_path_entries.is_empty() {
-        screen.render_panel(&inv_lines);
-        Confirm::new()
-            .with_prompt("Remove thoth entries from Windows User PATH?")
-            .default(true)
-            .interact()?
+        let Some(v) = screen.confirm_cancellable(
+            "Remove thoth entries from Windows User PATH?",
+            &inv_lines,
+            true,
+        )?
+        else {
+            return Ok(None);
+        };
+        v
     } else {
         false
     };
 
     let remove_thoth_home_env = if let Some(ref val) = inv.thoth_home_env {
-        screen.render_panel(&inv_lines);
-        Confirm::new()
-            .with_prompt(format!("Unset THOTH_HOME ('{val}')?"))
-            .default(false)
-            .interact()?
+        let prompt = format!("Unset THOTH_HOME ('{val}')?");
+        let Some(v) = screen.confirm_cancellable(&prompt, &inv_lines, false)? else {
+            return Ok(None);
+        };
+        v
     } else {
         false
     };
 
     let remove_windows_app_entry = if inv.has_windows_app_entry {
-        screen.render_panel(&inv_lines);
-        Confirm::new()
-            .with_prompt("Remove Thoth from Windows Installed Apps?")
-            .default(true)
-            .interact()?
+        let Some(v) = screen.confirm_cancellable(
+            "Remove Thoth from Windows Installed Apps & Start Menu?",
+            &inv_lines,
+            true,
+        )?
+        else {
+            return Ok(None);
+        };
+        v
     } else {
         false
     };
 
     let vault_action = if inv.vault_exists {
-        screen.render_panel(&inv_lines);
-        let mut vault_options = vec!["Keep entire Obsidian vault (notes + audio)".to_string()];
+        let mut vault_options = vec![SelectOption::new(
+            "Keep entire Obsidian vault (notes + audio)",
+            inv_lines.clone(),
+        )];
         if inv.has_vault_internals {
-            vault_options.push(format!(
-                "Keep notes, delete only .audio/.queue/index ({})",
-                format_bytes(inv.vault_internal_bytes)
+            vault_options.push(SelectOption::new(
+                format!(
+                    "Keep notes, delete only .audio/.queue/index ({})",
+                    format_bytes(inv.vault_internal_bytes)
+                ),
+                inv_lines.clone(),
             ));
         }
-        vault_options.push(format!(
-            "Delete ENTIRE vault incl. {} note(s) (irreversible)",
-            inv.vault_notes_count
+        vault_options.push(SelectOption::new(
+            format!(
+                "Delete ENTIRE vault incl. {} note(s) (irreversible)",
+                inv.vault_notes_count
+            ),
+            inv_lines.clone(),
         ));
 
-        let pick = Select::new()
-            .with_prompt("Obsidian vault action")
-            .items(&vault_options)
-            .default(0)
-            .interact()?;
+        let Some(pick) =
+            screen.select_with_preview_cancellable("Obsidian vault action", &vault_options, 0)?
+        else {
+            return Ok(None);
+        };
 
         if pick == 0 {
             VaultAction::KeepAll
         } else if inv.has_vault_internals && pick == 1 {
             VaultAction::CleanThothDataOnly
         } else {
-            screen.render_panel(&[
+            let warn_panel = [
                 PanelLine::red("WARNING: Vault deletion"),
                 PanelLine::normal(format!("Path: {}", inv.vault_dir.display())),
-            ]);
-            let confirm_wipe = Confirm::new()
-                .with_prompt("Permanently delete ALL notes in vault?")
-                .default(false)
-                .interact()?;
-            if confirm_wipe {
-                VaultAction::DeleteEntireVault
-            } else {
-                VaultAction::KeepAll
+            ];
+            match screen.confirm_cancellable(
+                "Permanently delete ALL notes in vault?",
+                &warn_panel,
+                false,
+            )? {
+                Some(true) => VaultAction::DeleteEntireVault,
+                Some(false) => VaultAction::KeepAll,
+                None => return Ok(None),
             }
         }
     } else {

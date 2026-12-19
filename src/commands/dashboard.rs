@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use chrono::Local;
-use dialoguer::{Confirm, Input};
 
 use crate::audio::{MIC_WAV_NAME, SYSTEM_WAV_NAME};
 use crate::commands::process::{
@@ -324,6 +323,14 @@ fn build_main_menu_preview(
                 provider_label(cfg.llm_provider)
             )));
             lines.push(PanelLine::normal(format!(
+                "Diarize : {}",
+                if cfg.diarization_enabled {
+                    "Enabled (ONNX)"
+                } else {
+                    "Disabled"
+                }
+            )));
+            lines.push(PanelLine::normal(format!(
                 "Vault   : {}",
                 cfg.vault_dir.display()
             )));
@@ -340,11 +347,19 @@ fn build_main_menu_preview(
             )),
             PanelLine::normal(format!("LLM     : {}", cfg.llm_model)),
             PanelLine::normal(format!(
+                "Diarize : {}",
+                if cfg.diarization_enabled {
+                    "Enabled (ONNX)"
+                } else {
+                    "Disabled"
+                }
+            )),
+            PanelLine::normal(format!(
                 "Langs   : {} -> {}",
                 cfg.whisper_language, cfg.summary_language
             )),
             PanelLine::empty(),
-            PanelLine::dim("Change vault, models, API provider, or language."),
+            PanelLine::dim("Change vault, models, API provider, diarization, or language."),
         ],
         MainMenuAction::Uninstall => vec![
             PanelLine::red("Interactive Uninstaller"),
@@ -368,7 +383,7 @@ fn build_main_menu_preview(
 
 fn handle_start_recording(cfg: &Config, screen: &mut PinnedScreen) -> Result<()> {
     screen.set_subtitle("New Recording");
-    screen.render_panel(&[
+    let panel = [
         PanelLine::gold("Start a new recording"),
         PanelLine::empty(),
         PanelLine::normal(format!("Mic     : {}", cfg.speaker_name)),
@@ -376,12 +391,14 @@ fn handle_start_recording(cfg: &Config, screen: &mut PinnedScreen) -> Result<()>
         PanelLine::empty(),
         PanelLine::dim("Type an optional short name (e.g. sprint-review)"),
         PanelLine::dim("or press Enter to let the LLM generate a title."),
-    ]);
+        PanelLine::dim("Press Esc to return to the main menu."),
+    ];
 
-    let raw_name: String = Input::new()
-        .with_prompt("Recording name (optional)")
-        .allow_empty(true)
-        .interact_text()?;
+    let Some(raw_name) =
+        screen.input_cancellable("Recording name (optional)", &panel, None, true, false)?
+    else {
+        return Ok(());
+    };
     let trimmed = raw_name.trim();
     let name = if trimmed.is_empty() {
         None
@@ -654,16 +671,17 @@ fn process_sessions_interactive(
         0 => AudioDisposition::Ask,
         1 => AudioDisposition::KeepOgg,
         2 => {
-            screen.render_panel(&[
+            let warn_panel = [
                 PanelLine::red("Confirm automatic audio deletion"),
                 PanelLine::empty(),
                 PanelLine::dim("Raw WAV tracks will be deleted after processing."),
-            ]);
-            let ok = Confirm::new()
-                .with_prompt("Delete raw audio automatically after each note?")
-                .default(false)
-                .interact()?;
-            if !ok {
+            ];
+            let ok = screen.confirm_cancellable(
+                "Delete raw audio automatically after each note?",
+                &warn_panel,
+                false,
+            )?;
+            if ok != Some(true) {
                 return Ok(());
             }
             AudioDisposition::Delete
@@ -771,22 +789,32 @@ fn ask_keep_audio_interactive(
         SelectOption::new("Delete audio permanently", del_preview),
     ];
 
-    let choice = screen.select_with_preview("Audio for this recording", &options, 0)?;
-    if choice == 0 {
-        return Ok(true);
-    }
+    loop {
+        let Some(choice) =
+            screen.select_with_preview_cancellable("Audio for this recording", &options, 0)?
+        else {
+            return Ok(true);
+        };
+        if choice == 0 {
+            return Ok(true);
+        }
 
-    screen.render_panel(&[
-        PanelLine::red("Confirm audio deletion"),
-        PanelLine::empty(),
-        PanelLine::normal(format!("Note: {}", result.title)),
-        PanelLine::dim("Your Markdown notes will not be touched."),
-    ]);
-    let confirmed = Confirm::new()
-        .with_prompt("Permanently delete raw audio files?")
-        .default(false)
-        .interact()?;
-    Ok(!confirmed)
+        let confirm_panel = [
+            PanelLine::red("Confirm audio deletion"),
+            PanelLine::empty(),
+            PanelLine::normal(format!("Note: {}", result.title)),
+            PanelLine::dim("Your Markdown notes will not be touched."),
+        ];
+        match screen.confirm_cancellable(
+            "Permanently delete raw audio files?",
+            &confirm_panel,
+            false,
+        )? {
+            Some(true) => return Ok(false),
+            Some(false) => return Ok(true),
+            None => continue,
+        }
+    }
 }
 
 fn handle_status_screen(cfg: &Config, screen: &mut PinnedScreen) -> Result<()> {
@@ -845,6 +873,14 @@ fn handle_status_screen(cfg: &Config, screen: &mut PinnedScreen) -> Result<()> {
             "LLM     : {} ({})",
             cfg.llm_model,
             provider_label(cfg.llm_provider)
+        )));
+        lines.push(PanelLine::normal(format!(
+            "Diarize : {}",
+            if cfg.diarization_enabled {
+                "Enabled (ONNX)"
+            } else {
+                "Disabled"
+            }
         )));
         if !snap.pending.is_empty() {
             lines.push(PanelLine::empty());
