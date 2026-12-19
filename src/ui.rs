@@ -387,18 +387,21 @@ impl PinnedScreen {
                     return Ok(SelectOutcome::Reload(selected));
                 }
 
+                let inline_footer_prompt = labels.len() < MAX_VISIBLE_MENU_ROWS;
                 let mut panel = build_panel(selected);
-                if panel.len() < 18 {
-                    panel.push(PanelLine::empty());
+                if !inline_footer_prompt {
+                    if panel.len() < 18 {
+                        panel.push(PanelLine::empty());
+                    }
+                    let counter = if labels.len() > MAX_VISIBLE_MENU_ROWS {
+                        format!(" [{}/{}]", selected + 1, labels.len())
+                    } else {
+                        String::new()
+                    };
+                    panel.push(PanelLine::dim(format!(
+                        "{prompt}{counter} (↑/↓, Enter, Esc)"
+                    )));
                 }
-                let counter = if labels.len() > MAX_VISIBLE_MENU_ROWS {
-                    format!(" [{}/{}]", selected + 1, labels.len())
-                } else {
-                    String::new()
-                };
-                panel.push(PanelLine::dim(format!(
-                    "{prompt}{counter} (↑/↓, Enter, Esc)"
-                )));
 
                 let max_cols = console_width().unwrap_or(118);
                 let frame = render_split_frame_with_badge(
@@ -409,13 +412,22 @@ impl PinnedScreen {
                     max_cols,
                 );
                 let menu = render_footer_menu(labels, selected, true, max_cols);
+                let footer = if inline_footer_prompt {
+                    let header = truncate_chars(
+                        &format!("{prompt} (↑/↓, Enter, Esc)"),
+                        max_cols.saturating_sub(2),
+                    );
+                    format!("  \x1b[1;36m{header}\x1b[0m\x1b[K\n{menu}")
+                } else {
+                    menu
+                };
 
                 let mut out = io::stdout();
                 if !self.initialized {
                     let _ = write!(out, "\x1b]0;thoth — {}\x07\x1b[2J\x1b[3J", self.subtitle);
                     self.initialized = true;
                 }
-                let _ = write!(out, "\x1b[H{frame}\x1b[K\n{menu}\x1b[J");
+                let _ = write!(out, "\x1b[H{frame}\x1b[K\n{footer}\x1b[J");
                 let _ = out.flush();
 
                 let key = match refresh_ms {
@@ -541,20 +553,13 @@ impl PinnedScreen {
         panel: &[PanelLine],
         default_yes: bool,
     ) -> Result<Option<bool>> {
-        let mut enriched = panel.to_vec();
-        if !enriched.is_empty() {
-            enriched.push(PanelLine::empty());
-        }
-        for wrapped in wrap_text(prompt, 54) {
-            enriched.push(PanelLine::cyan(wrapped));
-        }
         let options = [
-            SelectOption::new("Yes", enriched.clone()),
-            SelectOption::new("No", enriched),
+            SelectOption::new("Yes", panel.to_vec()),
+            SelectOption::new("No", panel.to_vec()),
         ];
         let default_idx = if default_yes { 0 } else { 1 };
         Ok(self
-            .select_with_preview_cancellable("Confirm", &options, default_idx)?
+            .select_with_preview_cancellable(prompt, &options, default_idx)?
             .map(|idx| idx == 0))
     }
 
