@@ -65,6 +65,7 @@ impl UninstallPlan {
 
 #[derive(Debug, Default)]
 pub struct UninstallOutcome {
+    pub completed: bool,
     pub deferred_cleanup_paths: Vec<PathBuf>,
 }
 
@@ -127,13 +128,14 @@ pub fn run_uninstall(screen: &mut PinnedScreen) -> Result<UninstallOutcome> {
         return Ok(UninstallOutcome::default());
     }
 
-    screen.render_panel(&plan_summary_panel_lines(&inventory, &plan));
-
-    let proceed = Confirm::new()
-        .with_prompt("Proceed with uninstall?")
-        .default(false)
-        .interact()?;
-    if !proceed {
+    let summary_lines = plan_summary_panel_lines(&inventory, &plan);
+    let confirm_options = [
+        SelectOption::new("Cancel — keep everything", summary_lines.clone()),
+        SelectOption::new("Yes, uninstall selected items", summary_lines),
+    ];
+    let proceed =
+        screen.select_with_preview_cancellable("Confirm uninstall", &confirm_options, 0)?;
+    if proceed != Some(1) {
         screen.render_panel(&[PanelLine::dim("Uninstall cancelled. Nothing was modified.")]);
         return Ok(UninstallOutcome::default());
     }
@@ -673,7 +675,7 @@ fn execute_uninstall(
     }
 
     let current_exe = std::env::current_exe().ok();
-    let outcome = execute_filesystem_cleanup(
+    let mut outcome = execute_filesystem_cleanup(
         &inv.tools_root,
         &inv.extra_binaries,
         &inv.config_dir,
@@ -681,6 +683,7 @@ fn execute_uninstall(
         plan,
         current_exe.as_deref(),
     )?;
+    outcome.completed = true;
 
     if plan.remove_config {
         done_lines.push(PanelLine::green("✓ Removed configuration directory"));

@@ -25,7 +25,7 @@ pub fn run(cli: Cli, own_console: bool) -> Result<RunOutcome> {
             let cfg = Config::load_or_run_wizard()?;
             let outcome = dashboard::run_dashboard(cfg, own_console)?;
             Ok(RunOutcome {
-                pause_on_exit: own_console && !outcome.deferred_cleanup_paths.is_empty(),
+                pause_on_exit: false,
                 deferred_cleanup_paths: outcome.deferred_cleanup_paths,
             })
         }
@@ -40,8 +40,11 @@ pub fn run(cli: Cli, own_console: bool) -> Result<RunOutcome> {
         Some(Command::Uninstall) => {
             let mut screen = PinnedScreen::new("Interactive Uninstaller", own_console);
             let uninstall_outcome = uninstall::run_uninstall(&mut screen)?;
+            if uninstall_outcome.completed && own_console {
+                std::thread::sleep(std::time::Duration::from_millis(1800));
+            }
             Ok(RunOutcome {
-                pause_on_exit: own_console,
+                pause_on_exit: own_console && !uninstall_outcome.completed,
                 deferred_cleanup_paths: uninstall_outcome.deferred_cleanup_paths,
             })
         }
@@ -102,7 +105,7 @@ fn run_no_subcommand(own_console: bool) -> Result<RunOutcome> {
 
     let outcome = dashboard::run_dashboard(cfg, true)?;
     Ok(RunOutcome {
-        pause_on_exit: !outcome.deferred_cleanup_paths.is_empty(),
+        pause_on_exit: false,
         deferred_cleanup_paths: outcome.deferred_cleanup_paths,
     })
 }
