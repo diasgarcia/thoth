@@ -1,0 +1,295 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use dialoguer::{Confirm, Select};
+use indicatif::{ProgressBar, ProgressStyle};
+
+use crate::audio::{MIC_WAV_NAME, SYSTEM_WAV_NAME, compress_wav_to_ogg};
+use crate::config::Config;
+use crate::llm::{Summarizer, SummaryRequest};
+use crate::transcribe::whisper::WhisperCliTranscriber;
+use crate::transcribe::{
+    Transcriber, merge_segments, render_plain_transcript, render_raw_markdown,
+};
+use crate::vault::index::{NoteEntry, VaultIndex, normalize_tag};
+use crate::vault::markdown::{
+    render_summary_markdown, slugify, summary_note_stem, validate_related_links,
+};
+use crate::vault::{
+    QueuedSession, build_audio_archive_dir, build_output_dir, ensure_vault_layout,
+    list_pending_sessions, select_sessions,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioDisposition {
+    Ask,
+    KeepOgg,
+    Delete,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ProcessingTimings {
+    pub whisper: Duration,
+    pub llm: Duration,
+    pub total: Duration,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessedSession {
+    pub output_dir: PathBuf,
+    pub raw_path: PathBuf,
+    pub summary_path: PathBuf,
+    pub title: String,
+    pub slug: String,
+    pub timings: ProcessingTimings,
+}
+
+pub fn run_process(
+    cfg: &Config,
+    last: Option<usize>,
+    keep_audio: bool,
+    delete_audio: bool,
+) -> Result<()> {
+    ensure_vault_layout(&cfg.vault_dir)?;
+
+    let pending = list_pending_sessions(&cfg.vault_dir)?;
+    let selected = select_sessions(pending, last);
+    if selected.is_empty() {
+        println!("No pending recordings in queue.");
+        return Ok(());
+    }
+
+    let transcriber = WhisperCliTranscriber::new(
+        cfg.whisper_bin.clone(),
+        cfg.whisper_model.clone(),
+        cfg.whisper_vad_model.clone(),
+        cfg.whisper_language.clone(),
+    );
+    let summarizer = cfg.build_summarizer()?;
+
+    let disposition = if keep_audio {
+        AudioDisposition::KeepOgg
+    } else if delete_audio {
+        AudioDisposition::Delete
+    } else {
+        AudioDisposition::Ask
+    };
+
+    let mut index = VaultIndex::load_or_rebuild(&cfg.vault_dir)?;
+    let total = selected.len();
+
+    for (idx, session) in selected.into_iter().enumerate() {
+        println!(
+            "\n[{}/{}] Processing {}...",
+            idx + 1,
+            total,
+            session.meta.id
+        );
+        let result =
+            process_single_session(cfg, &session, &transcriber, summarizer.as_ref(), &mut index)?;
+        index.save(&cfg.vault_dir)?;
+
+        println!("  Raw:     {}", result.raw_path.display());
+        println!("  Summary: {}", result.summary_path.display());
+        println!(
+            "  Timing:  {:.1}s total (Whisper {:.1}s · LLM {:.1}s)",
+            result.timings.total.as_secs_f64(),
+            result.timings.whisper.as_secs_f64(),
+            result.timings.llm.as_secs_f64(),
+        );
+
+        handle_audio_after_process(cfg, &session, &result.slug, disposition)?;
+    }
+
+    println!("\nDone.");
+    Ok(())
+}
+
+pub fn process_single_session(
+    cfg: &Config,
+    session: &QueuedSession,
+    transcriber: &dyn Transcriber,
+    summarizer: &dyn Summarizer,
+    index: &mut VaultIndex,
+) -> Result<ProcessedSession> {
+    let total_start = Instant::now();
+    let mic_wav = session.dir.join(MIC_WAV_NAME);
+    let sys_wav = session.dir.join(SYSTEM_WAV_NAME);
+
+    let whisper_start = Instant::now();
+    let mic_segments = transcriber.transcribe(&mic_wav, &cfg.speaker_name)?;
+    let sys_segments = transcriber.transcribe(&sys_wav, "Call")?;
+    let whisper_elapsed = whisper_start.elapsed();
+
+    let merged = merge_segments(mic_segments, sys_segments);
+    let plain_transcript = render_plain_transcript(&merged);
+
+    let recent = index.recent_notes(50);
+    let known_files = index.known_note_files();
+
+    let llm_start = Instant::now();
+    let req = SummaryRequest {
+        transcript: if plain_transcript.is_empty() {
+            "(empty recording)"
+        } else {
+            &plain_transcript
+        },
+        user_title_hint: session.meta.name.as_deref(),
+        summary_language: &cfg.summary_language,
+        existing_tags: &index.tags,
+        recent_notes: &recent,
+    };
+    let summary = summarizer.summarize(&req)?;
+    let llm_elapsed = llm_start.elapsed();
+
+    let slug_source = session
+        .meta
+        .name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&summary.title);
+    let slug = slugify(slug_source);
+
+    let output_dir = build_output_dir(&cfg.vault_dir, session.meta.started_at, &slug);
+    fs::create_dir_all(&output_dir)
+        .with_context(|| format!("failed to create output dir {}", output_dir.display()))?;
+
+    let final_session_id = output_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| session.meta.id.clone());
+
+    let raw_md = render_raw_markdown(session.meta.started_at, &final_session_id, &merged);
+    let raw_path = output_dir.join("raw.md");
+    fs::write(&raw_path, raw_md)?;
+
+    let valid_related = validate_related_links(&summary.related, &known_files);
+    let duration_secs = session
+        .meta
+        .ended_at
+        .map(|end| (end - session.meta.started_at).num_seconds().max(0) as u64)
+        .unwrap_or(0);
+
+    let note_stem = summary_note_stem(session.meta.started_at, &summary.title);
+    let summary_md = render_summary_markdown(
+        session.meta.started_at,
+        duration_secs,
+        &summary,
+        &valid_related,
+    );
+    let summary_path = output_dir.join(format!("{note_stem}.md"));
+    fs::write(&summary_path, summary_md)?;
+
+    let clean_tags: Vec<String> = summary
+        .tags
+        .iter()
+        .map(|t| normalize_tag(t))
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    index.upsert_note(
+        NoteEntry {
+            title: summary.title.clone(),
+            file: note_stem,
+            date: session.meta.started_at.format("%Y-%m-%d").to_string(),
+            tags: clean_tags,
+        },
+        &summary.new_tags,
+    );
+
+    Ok(ProcessedSession {
+        output_dir,
+        raw_path,
+        summary_path,
+        title: summary.title,
+        slug,
+        timings: ProcessingTimings {
+            whisper: whisper_elapsed,
+            llm: llm_elapsed,
+            total: total_start.elapsed(),
+        },
+    })
+}
+
+fn handle_audio_after_process(
+    cfg: &Config,
+    session: &QueuedSession,
+    slug: &str,
+    disposition: AudioDisposition,
+) -> Result<()> {
+    let keep = match disposition {
+        AudioDisposition::KeepOgg => true,
+        AudioDisposition::Delete => false,
+        AudioDisposition::Ask => {
+            let options = [
+                "Keep compressed audio (.ogg in .audio/, gitignored)",
+                "Delete audio permanently",
+            ];
+            let choice = Select::new()
+                .with_prompt("What should thoth do with this recording's audio?")
+                .items(&options)
+                .default(0)
+                .interact()?;
+
+            if choice == 0 {
+                true
+            } else {
+                let confirmed = Confirm::new()
+                    .with_prompt("Are you sure you want to permanently delete the audio files?")
+                    .default(false)
+                    .interact()?;
+                !confirmed
+            }
+        }
+    };
+
+    if keep {
+        archive_session_audio(cfg, session, slug)?;
+    }
+
+    fs::remove_dir_all(&session.dir)
+        .with_context(|| format!("failed to clean queue folder {}", session.dir.display()))?;
+
+    if !keep {
+        println!("  Audio deleted.");
+    }
+    Ok(())
+}
+
+fn archive_session_audio(cfg: &Config, session: &QueuedSession, slug: &str) -> Result<()> {
+    let archive_dir = build_audio_archive_dir(&cfg.vault_dir, session.meta.started_at, slug);
+    let mic_wav = session.dir.join(MIC_WAV_NAME);
+    let sys_wav = session.dir.join(SYSTEM_WAV_NAME);
+
+    let started = Instant::now();
+    let spinner = ProgressBar::new_spinner();
+    let style = ProgressStyle::with_template("  {spinner:.cyan} [{elapsed_precise}] {msg}")
+        .unwrap_or_else(|_| ProgressStyle::default_spinner());
+    spinner.set_style(style);
+    spinner.set_message("Compressing audio to .ogg...".to_string());
+    spinner.enable_steady_tick(Duration::from_millis(120));
+
+    let result = (|| -> Result<()> {
+        compress_if_nonempty(&cfg.ffmpeg_bin, &mic_wav, &archive_dir.join("mic.ogg"))?;
+        compress_if_nonempty(&cfg.ffmpeg_bin, &sys_wav, &archive_dir.join("system.ogg"))?;
+        Ok(())
+    })();
+    spinner.finish_and_clear();
+    result?;
+
+    println!(
+        "  ✓ Audio archived (.ogg) in {:.1}s: {}",
+        started.elapsed().as_secs_f64(),
+        archive_dir.display()
+    );
+    Ok(())
+}
+
+fn compress_if_nonempty(ffmpeg_bin: &Path, wav: &Path, ogg: &Path) -> Result<()> {
+    if wav.exists() && fs::metadata(wav)?.len() >= 3_200 {
+        compress_wav_to_ogg(ffmpeg_bin, wav, ogg)?;
+    }
+    Ok(())
+}
