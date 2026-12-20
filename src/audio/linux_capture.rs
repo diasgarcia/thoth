@@ -308,10 +308,9 @@ fn write_s16le_bytes<W: std::io::Write + std::io::Seek>(
     }
 
     let rest = &bytes[idx..];
-    let pairs = rest.chunks_exact(2);
-    let rem = pairs.remainder();
+    let (pairs, rem) = rest.as_chunks::<2>();
     for pair in pairs {
-        let sample = i16::from_le_bytes([pair[0], pair[1]]);
+        let sample = i16::from_le_bytes(*pair);
         writer.write_sample(sample)?;
     }
     if let Some(&b) = rem.first() {

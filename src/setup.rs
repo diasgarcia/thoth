@@ -23,6 +23,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(windows)]
 const UNINSTALL_REG_PATH: &str = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Thoth";
 
+#[cfg(any(windows, target_os = "linux", test))]
 const WHISPER_REPO: &str = "ggml-org/whisper.cpp";
 #[cfg(any(windows, target_os = "linux"))]
 const WHISPER_RELEASES_ATOM: &str = "https://github.com/ggml-org/whisper.cpp/releases.atom";
@@ -353,7 +354,7 @@ pub fn ensure_whisper_binary(
         } else if !auto_confirm {
             eprintln!("  ! Install whisper-cpp via Homebrew: `brew install whisper-cpp`");
         }
-        return Ok(target_bin.to_path_buf());
+        Ok(target_bin.to_path_buf())
     }
 
     #[cfg(target_os = "linux")]
@@ -399,7 +400,7 @@ pub fn ensure_whisper_binary(
             );
         }
         platform::set_executable_permission(&final_bin);
-        return Ok(final_bin);
+        Ok(final_bin)
     }
 
     #[cfg(windows)]

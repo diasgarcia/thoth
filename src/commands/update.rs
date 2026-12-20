@@ -395,14 +395,14 @@ pub fn run_update_interactive(screen: &mut PinnedScreen) -> Result<UpdateOutcome
     screen.render_steps("Updating thoth...", &steps);
     let backup = swap_binary(&current_exe, &new_exe)?;
     let tools_root = resolve_installed_tools_root();
-    let registered_bin = sync_installed_binary_if_needed(&current_exe, &tools_root)
+    let _registered_bin = sync_installed_binary_if_needed(&current_exe, &tools_root)
         .unwrap_or_else(|_| current_exe.clone());
 
     #[cfg(windows)]
     {
         let _ = register_windows_uninstaller_with_version(
             &tools_root,
-            &registered_bin,
+            &_registered_bin,
             &release.tag_name,
         );
     }
@@ -464,14 +464,14 @@ fn download_and_install_release(release: &ThothRelease) -> Result<UpdateOutcome>
 
     let backup = swap_binary(&current_exe, &new_exe)?;
     let tools_root = resolve_installed_tools_root();
-    let registered_bin = sync_installed_binary_if_needed(&current_exe, &tools_root)
+    let _registered_bin = sync_installed_binary_if_needed(&current_exe, &tools_root)
         .unwrap_or_else(|_| current_exe.clone());
 
     #[cfg(windows)]
     {
         let _ = register_windows_uninstaller_with_version(
             &tools_root,
-            &registered_bin,
+            &_registered_bin,
             &release.tag_name,
         );
     }
