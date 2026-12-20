@@ -987,10 +987,24 @@ mod tests {
 
     #[test]
     fn collects_thoth_path_roots_without_including_cargo_bin() {
-        let tools_root = PathBuf::from(r"D:\tools\thoth");
-        let default_local = PathBuf::from(r"C:\Users\Alice\AppData\Local\thoth");
-        let cargo_exe = PathBuf::from(r"D:\tools\cargo\bin\thoth.exe");
-        let extracted_exe = PathBuf::from(r"C:\Users\Alice\Downloads\thoth-v0.1.1\thoth.exe");
+        let base = if cfg!(windows) {
+            PathBuf::from(r"D:\tools")
+        } else {
+            PathBuf::from("/opt/tools")
+        };
+        let home = if cfg!(windows) {
+            PathBuf::from(r"C:\Users\Alice")
+        } else {
+            PathBuf::from("/home/alice")
+        };
+        let tools_root = base.join("thoth");
+        let default_local = home.join("local").join("thoth");
+        let cargo_exe = base
+            .join("cargo")
+            .join("bin")
+            .join(platform::exe_name("thoth"));
+        let extracted_dir = home.join("Downloads").join("thoth-v0.1.1");
+        let extracted_exe = extracted_dir.join(platform::exe_name("thoth"));
 
         let from_cargo =
             collect_candidate_path_roots(&tools_root, Some(&default_local), Some(&cargo_exe));
@@ -999,7 +1013,7 @@ mod tests {
 
         assert_eq!(from_cargo.len(), 2);
         assert_eq!(from_extracted.len(), 3);
-        assert!(from_extracted.contains(&PathBuf::from(r"C:\Users\Alice\Downloads\thoth-v0.1.1")));
+        assert!(from_extracted.contains(&extracted_dir));
     }
 
     #[test]
