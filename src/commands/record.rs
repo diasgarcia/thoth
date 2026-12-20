@@ -9,21 +9,13 @@ use chrono::Local;
 
 use crate::audio::record_session_until_stop;
 use crate::config::Config;
+use crate::platform;
 use crate::vault::markdown::format_duration;
 use crate::vault::{
     ActiveRecording, QUEUE_DIR_NAME, QueuedSession, STOP_FILE_NAME, SessionMeta, SessionStatus,
     build_session_id, clear_active_recording, ensure_vault_layout, list_pending_sessions,
     read_active_recording, read_session_meta, write_active_recording, write_session_meta,
 };
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-#[cfg(windows)]
-const DETACHED_FLAGS: u32 = 0x0000_0200 | 0x0000_0008 | CREATE_NO_WINDOW;
 
 #[derive(Debug, Clone)]
 pub struct StatusSnapshot {
@@ -92,8 +84,7 @@ pub fn start_recording(cfg: &Config, name: Option<String>) -> Result<ActiveRecor
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-    #[cfg(windows)]
-    cmd.creation_flags(DETACHED_FLAGS);
+    platform::configure_detached_daemon_cmd(&mut cmd);
 
     let child = cmd
         .spawn()
@@ -214,23 +205,5 @@ pub fn run_daemon(session_dir: &Path) -> Result<()> {
 }
 
 pub fn is_process_alive(pid: u32) -> bool {
-    #[cfg(windows)]
-    {
-        let output = Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        match output {
-            Ok(out) => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                text.contains(&format!("\"{pid}\""))
-            }
-            Err(_) => false,
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = pid;
-        false
-    }
+    platform::is_process_alive(pid)
 }

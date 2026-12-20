@@ -6,10 +6,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use dialoguer::Confirm;
+use flate2::read::GzDecoder;
 use indicatif::{ProgressBar, ProgressStyle};
 use serde::Deserialize;
 use zip::ZipArchive;
 
+use crate::platform;
 use crate::ui::truncate_chars;
 
 #[cfg(windows)]
@@ -21,22 +23,26 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(windows)]
 const UNINSTALL_REG_PATH: &str = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Thoth";
 
-#[cfg(windows)]
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetConsoleProcessList(lpdw_process_list: *mut u32, dw_process_count: u32) -> u32;
-}
-
 const WHISPER_REPO: &str = "ggml-org/whisper.cpp";
+#[cfg(any(windows, target_os = "linux"))]
 const WHISPER_RELEASES_ATOM: &str = "https://github.com/ggml-org/whisper.cpp/releases.atom";
+#[cfg(any(windows, target_os = "linux"))]
 const WHISPER_RELEASES_API: &str =
     "https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=10";
+#[cfg(any(windows, target_os = "linux"))]
 const WHISPER_FALLBACK_TAG: &str = "b5907";
 const OLLAMA_LATEST_RELEASE_WEB: &str = "https://github.com/ollama/ollama/releases/latest";
 const OLLAMA_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/ollama/ollama/releases/latest";
+#[cfg(windows)]
 const FFMPEG_GYAN_LATEST_WEB: &str = "https://github.com/GyanD/codexffmpeg/releases/latest";
+#[cfg(windows)]
 const FFMPEG_BTBN_DIRECT_URL: &str = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
+#[cfg(target_os = "linux")]
+const FFMPEG_BTBN_LINUX_DIRECT_URL: &str = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz";
+#[cfg(target_os = "macos")]
+const FFMPEG_MACOS_EVERMEET_URL: &str = "https://evermeet.cx/ffmpeg/getrelease/zip";
+#[cfg(windows)]
 const FFMPEG_ESSENTIALS_FALLBACK_URL: &str =
     "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
 const SHERPA_ONNX_LATEST_RELEASE_WEB: &str =
@@ -114,10 +120,35 @@ pub fn select_whisper_asset(
         })
 }
 
-pub fn select_ollama_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
+pub fn select_whisper_asset_for_linux(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
     assets
         .iter()
-        .find(|a| a.name.eq_ignore_ascii_case("ollama-windows-amd64.zip"))
+        .find(|a| {
+            let n = a.name.to_lowercase();
+            n.contains("ubuntu") && n.contains("x64") && n.ends_with(".tar.gz")
+        })
+        .or_else(|| {
+            assets.iter().find(|a| {
+                let n = a.name.to_lowercase();
+                n.contains("linux") && n.contains("x64") && n.ends_with(".tar.gz")
+            })
+        })
+}
+
+pub fn select_ollama_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
+    if cfg!(target_os = "macos") {
+        assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("ollama-darwin.tgz"))
+    } else if cfg!(target_os = "linux") {
+        assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("ollama-linux-amd64.tar.zst"))
+    } else {
+        assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("ollama-windows-amd64.zip"))
+    }
 }
 
 pub fn select_ffmpeg_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
@@ -139,18 +170,7 @@ pub fn select_ffmpeg_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
 }
 
 pub fn is_own_console_window() -> bool {
-    #[cfg(windows)]
-    {
-        let mut pids = [0u32; 2];
-        // SAFETY: `pids` is a valid stack buffer of length 2 for `GetConsoleProcessList`.
-        let count = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) };
-        count == 1
-    }
-
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    platform::is_own_console_window()
 }
 
 pub fn wait_for_enter_to_close() {
@@ -258,12 +278,14 @@ pub fn installed_exe_path(tools_root: &Path) -> PathBuf {
 }
 
 pub fn install_binary_to_dir(current_exe: &Path, install_dir: &Path) -> Result<PathBuf> {
+    let default_name = platform::exe_name("thoth");
     let exe_name = current_exe
         .file_name()
-        .unwrap_or_else(|| std::ffi::OsStr::new("thoth.exe"));
+        .unwrap_or_else(|| std::ffi::OsStr::new(&default_name));
     let target = install_dir.join(exe_name);
 
     if paths_equal(current_exe, &target) {
+        platform::set_executable_permission(&target);
         return Ok(target);
     }
 
@@ -276,6 +298,7 @@ pub fn install_binary_to_dir(current_exe: &Path, install_dir: &Path) -> Result<P
             target.display()
         )
     })?;
+    platform::set_executable_permission(&target);
     Ok(target)
 }
 
@@ -284,18 +307,154 @@ pub fn ensure_whisper_binary(
     has_nvidia_gpu: bool,
     auto_confirm: bool,
 ) -> Result<PathBuf> {
+    let bin_name = platform::exe_name("whisper-cli");
     if target_bin.is_file() {
         return Ok(target_bin.to_path_buf());
     }
-    if let Some(found) = find_on_path("whisper-cli.exe") {
+    if let Some(found) = find_on_path(&bin_name) {
+        return Ok(found);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = has_nvidia_gpu;
+        for candidate in [
+            "/opt/homebrew/bin/whisper-cli",
+            "/usr/local/bin/whisper-cli",
+        ] {
+            let p = PathBuf::from(candidate);
+            if p.is_file() {
+                return Ok(p);
+            }
+        }
+        if let Some(brew) = find_on_path("brew") {
+            let should_install = auto_confirm
+                || Confirm::new()
+                    .with_prompt(
+                        "whisper-cli was not found. Install via Homebrew (`brew install whisper-cpp`)?",
+                    )
+                    .default(true)
+                    .interact()?;
+            if should_install {
+                let status = Command::new(brew)
+                    .args(["install", "whisper-cpp"])
+                    .status()
+                    .context("failed to run `brew install whisper-cpp`")?;
+                if status.success() {
+                    if let Some(found) = find_on_path("whisper-cli") {
+                        return Ok(found);
+                    }
+                    let opt = PathBuf::from("/opt/homebrew/bin/whisper-cli");
+                    if opt.is_file() {
+                        return Ok(opt);
+                    }
+                }
+            }
+        } else if !auto_confirm {
+            eprintln!("  ! Install whisper-cpp via Homebrew: `brew install whisper-cpp`");
+        }
+        return Ok(target_bin.to_path_buf());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = has_nvidia_gpu;
+        if !auto_confirm {
+            let should_download = Confirm::new()
+                .with_prompt(
+                    "whisper-cli was not found. Download whisper.cpp Linux build automatically?",
+                )
+                .default(true)
+                .interact()?;
+            if !should_download {
+                return Ok(target_bin.to_path_buf());
+            }
+        }
+
+        let asset = resolve_linux_whisper_asset();
+        let dest_dir = target_bin
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        fs::create_dir_all(&dest_dir)?;
+
+        let archive_path = dest_dir.join(".whisper-download.tar.gz");
+        download_file_with_progress(&asset.browser_download_url, &archive_path, &asset.name)?;
+        let extract_res = extract_tar_gz_matching(&archive_path, |entry_path| {
+            let name = entry_path.file_name()?.to_str()?;
+            if name == "whisper-cli" || is_shared_lib_filename(name) {
+                Some(dest_dir.join(name))
+            } else {
+                None
+            }
+        });
+        let _ = fs::remove_file(&archive_path);
+        extract_res?;
+
+        let final_bin = dest_dir.join("whisper-cli");
+        if !final_bin.is_file() {
+            bail!(
+                "downloaded {} but whisper-cli was not found inside the archive",
+                asset.name
+            );
+        }
+        platform::set_executable_permission(&final_bin);
+        return Ok(final_bin);
+    }
+
+    #[cfg(windows)]
+    {
+        if !auto_confirm {
+            let flavor = if has_nvidia_gpu { "CUDA GPU" } else { "CPU" };
+            let should_download = Confirm::new()
+                .with_prompt(format!(
+                    "whisper-cli.exe was not found. Download whisper.cpp ({flavor} build) automatically?"
+                ))
+                .default(true)
+                .interact()?;
+            if !should_download {
+                return Ok(target_bin.to_path_buf());
+            }
+        }
+
+        let asset = resolve_whisper_asset(has_nvidia_gpu);
+
+        let dest_dir = target_bin
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        fs::create_dir_all(&dest_dir)?;
+
+        let zip_path = dest_dir.join(".whisper-download.zip");
+        download_file_with_progress(&asset.browser_download_url, &zip_path, &asset.name)?;
+        let extract_res = extract_flat_binaries(&zip_path, &dest_dir);
+        let _ = fs::remove_file(&zip_path);
+        extract_res?;
+
+        let final_bin = dest_dir.join("whisper-cli.exe");
+        if !final_bin.is_file() {
+            bail!(
+                "downloaded {} but whisper-cli.exe was not found inside the archive",
+                asset.name
+            );
+        }
+        Ok(final_bin)
+    }
+}
+
+pub fn ensure_ffmpeg_binary(target_bin: &Path, auto_confirm: bool) -> Result<PathBuf> {
+    let bin_name = platform::exe_name("ffmpeg");
+    if target_bin.is_file() {
+        return Ok(target_bin.to_path_buf());
+    }
+    if let Some(found) = find_on_path(&bin_name) {
         return Ok(found);
     }
 
     if !auto_confirm {
-        let flavor = if has_nvidia_gpu { "CUDA GPU" } else { "CPU" };
         let should_download = Confirm::new()
             .with_prompt(format!(
-                "whisper-cli.exe was not found. Download whisper.cpp ({flavor} build) automatically?"
+                "{bin_name} (for .ogg audio archiving) was not found. Download automatically?"
             ))
             .default(true)
             .interact()?;
@@ -304,65 +463,50 @@ pub fn ensure_whisper_binary(
         }
     }
 
-    let asset = resolve_whisper_asset(has_nvidia_gpu);
-
     let dest_dir = target_bin
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     fs::create_dir_all(&dest_dir)?;
 
-    let zip_path = dest_dir.join(".whisper-download.zip");
-    download_file_with_progress(&asset.browser_download_url, &zip_path, &asset.name)?;
-    let extract_res = extract_flat_binaries(&zip_path, &dest_dir);
-    let _ = fs::remove_file(&zip_path);
-    extract_res?;
-
-    let final_bin = dest_dir.join("whisper-cli.exe");
-    if !final_bin.is_file() {
-        bail!(
-            "downloaded {} but whisper-cli.exe was not found inside the archive",
-            asset.name
-        );
+    #[cfg(windows)]
+    {
+        let zip_path = dest_dir.join(".ffmpeg-download.zip");
+        download_ffmpeg_archive_with_fallback(&zip_path)?;
+        let extract_res = extract_single_file_by_name(&zip_path, "ffmpeg.exe", target_bin);
+        let _ = fs::remove_file(&zip_path);
+        extract_res?;
+        Ok(target_bin.to_path_buf())
     }
-    Ok(final_bin)
+
+    #[cfg(target_os = "macos")]
+    {
+        let zip_path = dest_dir.join(".ffmpeg-download.zip");
+        download_file_with_progress(FFMPEG_MACOS_EVERMEET_URL, &zip_path, "ffmpeg-macos.zip")?;
+        let extract_res = extract_single_file_by_name(&zip_path, "ffmpeg", target_bin);
+        let _ = fs::remove_file(&zip_path);
+        extract_res?;
+        platform::set_executable_permission(target_bin);
+        Ok(target_bin.to_path_buf())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let archive_path = dest_dir.join(".ffmpeg-download.tar.xz");
+        download_file_with_progress(
+            FFMPEG_BTBN_LINUX_DIRECT_URL,
+            &archive_path,
+            "ffmpeg-master-latest-linux64-gpl.tar.xz",
+        )?;
+        let extract_res = extract_single_file_via_system_tar(&archive_path, "ffmpeg", target_bin);
+        let _ = fs::remove_file(&archive_path);
+        extract_res?;
+        platform::set_executable_permission(target_bin);
+        Ok(target_bin.to_path_buf())
+    }
 }
 
-pub fn ensure_ffmpeg_binary(target_bin: &Path, auto_confirm: bool) -> Result<PathBuf> {
-    if target_bin.is_file() {
-        return Ok(target_bin.to_path_buf());
-    }
-    if let Some(found) = find_on_path("ffmpeg.exe") {
-        return Ok(found);
-    }
-
-    if !auto_confirm {
-        let should_download = Confirm::new()
-            .with_prompt(
-                "ffmpeg.exe (for .ogg audio archiving) was not found. Download automatically?",
-            )
-            .default(true)
-            .interact()?;
-        if !should_download {
-            return Ok(target_bin.to_path_buf());
-        }
-    }
-
-    let dest_dir = target_bin
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    fs::create_dir_all(&dest_dir)?;
-
-    let zip_path = dest_dir.join(".ffmpeg-download.zip");
-    download_ffmpeg_archive_with_fallback(&zip_path)?;
-    let extract_res = extract_single_file_by_name(&zip_path, "ffmpeg.exe", target_bin);
-    let _ = fs::remove_file(&zip_path);
-    extract_res?;
-
-    Ok(target_bin.to_path_buf())
-}
-
+#[cfg(windows)]
 fn download_ffmpeg_archive_with_fallback(zip_path: &Path) -> Result<()> {
     let mut errors: Vec<String> = Vec::new();
 
@@ -403,18 +547,19 @@ fn download_ffmpeg_archive_with_fallback(zip_path: &Path) -> Result<()> {
 }
 
 pub fn ensure_ollama_binary(target_bin: &Path, auto_confirm: bool) -> Result<PathBuf> {
+    let bin_name = platform::exe_name("ollama");
     if target_bin.is_file() {
         return Ok(target_bin.to_path_buf());
     }
-    if let Some(found) = find_on_path("ollama.exe") {
+    if let Some(found) = find_on_path(&bin_name) {
         return Ok(found);
     }
 
     if !auto_confirm {
         let should_download = Confirm::new()
-            .with_prompt(
-                "ollama.exe was not found. Download portable Ollama (~1.7 GB) automatically?",
-            )
+            .with_prompt(format!(
+                "{bin_name} was not found. Download portable Ollama automatically?"
+            ))
             .default(true)
             .interact()?;
         if !should_download {
@@ -422,40 +567,145 @@ pub fn ensure_ollama_binary(target_bin: &Path, auto_confirm: bool) -> Result<Pat
         }
     }
 
-    let asset = if let Some(tag) = resolve_github_latest_tag(OLLAMA_LATEST_RELEASE_WEB) {
-        ReleaseAsset {
-            name: "ollama-windows-amd64.zip".to_string(),
-            browser_download_url: format!(
-                "https://github.com/ollama/ollama/releases/download/{tag}/ollama-windows-amd64.zip"
-            ),
-        }
-    } else {
-        let release: GithubRelease = fetch_github_json(OLLAMA_LATEST_RELEASE_API)?;
-        select_ollama_asset(&release.assets)
-            .context("could not find ollama-windows-amd64.zip in latest Ollama GitHub release")?
-            .clone()
-    };
-
     let dest_dir = target_bin
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     fs::create_dir_all(&dest_dir)?;
 
-    let zip_path = dest_dir.join(".ollama-download.zip");
-    download_file_with_progress(&asset.browser_download_url, &zip_path, &asset.name)?;
-    let extract_res = extract_full_archive(&zip_path, &dest_dir);
-    let _ = fs::remove_file(&zip_path);
-    extract_res?;
+    #[cfg(windows)]
+    {
+        let asset = if let Some(tag) = resolve_github_latest_tag(OLLAMA_LATEST_RELEASE_WEB) {
+            ReleaseAsset {
+                name: "ollama-windows-amd64.zip".to_string(),
+                browser_download_url: format!(
+                    "https://github.com/ollama/ollama/releases/download/{tag}/ollama-windows-amd64.zip"
+                ),
+            }
+        } else {
+            let release: GithubRelease = fetch_github_json(OLLAMA_LATEST_RELEASE_API)?;
+            select_ollama_asset(&release.assets)
+                .context("could not find ollama-windows-amd64.zip in latest Ollama GitHub release")?
+                .clone()
+        };
 
-    let final_bin = dest_dir.join("ollama.exe");
-    if !final_bin.is_file() {
-        bail!(
-            "downloaded {} but ollama.exe was not found inside the archive",
-            asset.name
-        );
+        let zip_path = dest_dir.join(".ollama-download.zip");
+        download_file_with_progress(&asset.browser_download_url, &zip_path, &asset.name)?;
+        let extract_res = extract_full_archive(&zip_path, &dest_dir);
+        let _ = fs::remove_file(&zip_path);
+        extract_res?;
+
+        let final_bin = dest_dir.join("ollama.exe");
+        if !final_bin.is_file() {
+            bail!(
+                "downloaded {} but ollama.exe was not found inside the archive",
+                asset.name
+            );
+        }
+        Ok(final_bin)
     }
-    Ok(final_bin)
+
+    #[cfg(target_os = "macos")]
+    {
+        let asset = if let Some(tag) = resolve_github_latest_tag(OLLAMA_LATEST_RELEASE_WEB) {
+            ReleaseAsset {
+                name: "ollama-darwin.tgz".to_string(),
+                browser_download_url: format!(
+                    "https://github.com/ollama/ollama/releases/download/{tag}/ollama-darwin.tgz"
+                ),
+            }
+        } else {
+            let release: GithubRelease = fetch_github_json(OLLAMA_LATEST_RELEASE_API)?;
+            select_ollama_asset(&release.assets)
+                .context("could not find ollama-darwin.tgz in latest Ollama GitHub release")?
+                .clone()
+        };
+
+        let archive_path = dest_dir.join(".ollama-download.tgz");
+        download_file_with_progress(&asset.browser_download_url, &archive_path, &asset.name)?;
+        let extract_res = extract_full_tar_gz(&archive_path, &dest_dir);
+        let _ = fs::remove_file(&archive_path);
+        extract_res?;
+
+        let final_bin = dest_dir.join("ollama");
+        if !final_bin.is_file() {
+            bail!(
+                "downloaded {} but ollama binary was not found inside the archive",
+                asset.name
+            );
+        }
+        platform::set_executable_permission(&final_bin);
+        Ok(final_bin)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if find_on_path("zstd").is_none() {
+            if !auto_confirm {
+                eprintln!(
+                    "  ! Install Ollama on Linux with: curl -fsSL https://ollama.com/install.sh | sh"
+                );
+            }
+            return Ok(target_bin.to_path_buf());
+        }
+
+        let asset = if let Some(tag) = resolve_github_latest_tag(OLLAMA_LATEST_RELEASE_WEB) {
+            ReleaseAsset {
+                name: "ollama-linux-amd64.tar.zst".to_string(),
+                browser_download_url: format!(
+                    "https://github.com/ollama/ollama/releases/download/{tag}/ollama-linux-amd64.tar.zst"
+                ),
+            }
+        } else {
+            let release: GithubRelease = fetch_github_json(OLLAMA_LATEST_RELEASE_API)?;
+            select_ollama_asset(&release.assets)
+                .context(
+                    "could not find ollama-linux-amd64.tar.zst in latest Ollama GitHub release",
+                )?
+                .clone()
+        };
+
+        let archive_path = dest_dir.join(".ollama-download.tar.zst");
+        download_file_with_progress(&asset.browser_download_url, &archive_path, &asset.name)?;
+        let spinner = extraction_spinner("Extracting portable Ollama...");
+        let status = Command::new("tar")
+            .args(["--zstd", "-xf"])
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&dest_dir)
+            .status()
+            .context("failed to run `tar --zstd` to extract Ollama")?;
+        spinner.finish_and_clear();
+        let _ = fs::remove_file(&archive_path);
+        if !status.success() {
+            bail!("`tar --zstd` exited with {status} while extracting Ollama");
+        }
+
+        let candidate = if dest_dir.join("bin").join("ollama").is_file() {
+            dest_dir.join("bin").join("ollama")
+        } else {
+            dest_dir.join("ollama")
+        };
+        if !candidate.is_file() {
+            bail!(
+                "downloaded {} but ollama binary was not found inside the archive",
+                asset.name
+            );
+        }
+        platform::set_executable_permission(&candidate);
+        Ok(candidate)
+    }
+}
+
+pub fn is_shared_lib_filename(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    if cfg!(windows) {
+        lower.ends_with(".dll")
+    } else if cfg!(target_os = "macos") {
+        lower.ends_with(".dylib")
+    } else {
+        lower.ends_with(".so") || lower.contains(".so.")
+    }
 }
 
 pub fn extract_release_tag_from_url(url: &str) -> Option<String> {
@@ -469,6 +719,16 @@ pub fn extract_release_tag_from_url(url: &str) -> Option<String> {
 
 pub fn sherpa_onnx_windows_archive_name(tag: &str) -> String {
     format!("sherpa-onnx-{tag}-win-x64-shared-MT-Release-no-tts.tar.bz2")
+}
+
+pub fn sherpa_onnx_archive_name_for_platform(tag: &str) -> String {
+    if cfg!(windows) {
+        sherpa_onnx_windows_archive_name(tag)
+    } else if cfg!(target_os = "macos") {
+        format!("sherpa-onnx-{tag}-osx-arm64-shared-no-tts.tar.bz2")
+    } else {
+        format!("sherpa-onnx-{tag}-linux-x64-shared-no-tts.tar.bz2")
+    }
 }
 
 fn resolve_github_latest_tag(latest_web_url: &str) -> Option<String> {
@@ -486,6 +746,7 @@ fn resolve_github_latest_tag(latest_web_url: &str) -> Option<String> {
     extract_release_tag_from_url(target)
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 fn fetch_text_url(url: &str) -> Result<String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
@@ -546,6 +807,7 @@ pub fn parse_download_assets_from_expanded_html(html: &str, repo: &str) -> Vec<R
     assets
 }
 
+#[cfg(windows)]
 fn resolve_whisper_asset(has_nvidia_gpu: bool) -> ReleaseAsset {
     if let Ok(atom) = fetch_text_url(WHISPER_RELEASES_ATOM) {
         for tag in parse_release_tags_from_atom(&atom, WHISPER_REPO)
@@ -583,6 +845,40 @@ fn resolve_whisper_asset(has_nvidia_gpu: bool) -> ReleaseAsset {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn resolve_linux_whisper_asset() -> ReleaseAsset {
+    if let Ok(atom) = fetch_text_url(WHISPER_RELEASES_ATOM) {
+        for tag in parse_release_tags_from_atom(&atom, WHISPER_REPO)
+            .into_iter()
+            .take(6)
+        {
+            let url = format!("https://github.com/{WHISPER_REPO}/releases/expanded_assets/{tag}");
+            if let Ok(html) = fetch_text_url(&url) {
+                let assets = parse_download_assets_from_expanded_html(&html, WHISPER_REPO);
+                if let Some(asset) = select_whisper_asset_for_linux(&assets) {
+                    return asset.clone();
+                }
+            }
+        }
+    }
+
+    if let Ok(releases) = fetch_github_json::<Vec<GithubRelease>>(WHISPER_RELEASES_API)
+        && let Some(asset) = releases
+            .iter()
+            .find_map(|rel| select_whisper_asset_for_linux(&rel.assets))
+    {
+        return asset.clone();
+    }
+
+    let name = "whisper-bin-ubuntu-x64.tar.gz";
+    ReleaseAsset {
+        name: name.to_string(),
+        browser_download_url: format!(
+            "https://github.com/{WHISPER_REPO}/releases/download/{WHISPER_FALLBACK_TAG}/{name}"
+        ),
+    }
+}
+
 fn resolve_sherpa_onnx_latest_tag() -> String {
     resolve_github_latest_tag(SHERPA_ONNX_LATEST_RELEASE_WEB)
         .unwrap_or_else(|| SHERPA_ONNX_FALLBACK_TAG.to_string())
@@ -598,7 +894,10 @@ where
 
     for entry in archive.entries().context("failed reading tar entries")? {
         let mut entry = entry.context("corrupted tar entry")?;
-        if !entry.header().entry_type().is_file() {
+        let entry_type = entry.header().entry_type();
+        let is_file = entry_type.is_file();
+        let is_symlink = entry_type.is_symlink();
+        if !is_file && !is_symlink {
             continue;
         }
         let path = entry
@@ -611,10 +910,28 @@ where
         if let Some(parent) = dest_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut out = File::create(&dest_path)
-            .with_context(|| format!("failed to create {}", dest_path.display()))?;
-        io::copy(&mut entry, &mut out)?;
-        extracted += 1;
+        if is_file {
+            if dest_path.exists() {
+                let _ = fs::remove_file(&dest_path);
+            }
+            let mut out = File::create(&dest_path)
+                .with_context(|| format!("failed to create {}", dest_path.display()))?;
+            io::copy(&mut entry, &mut out)?;
+            extracted += 1;
+        } else if is_symlink {
+            #[cfg(unix)]
+            if let Ok(Some(link_target)) = entry.link_name() {
+                let target_name = link_target
+                    .file_name()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| link_target.into_owned());
+                if dest_path.exists() || dest_path.symlink_metadata().is_ok() {
+                    let _ = fs::remove_file(&dest_path);
+                }
+                let _ = std::os::unix::fs::symlink(target_name, &dest_path);
+                extracted += 1;
+            }
+        }
     }
 
     Ok(extracted)
@@ -630,6 +947,114 @@ where
     extract_tar_reader_matching(decoder, filter)
 }
 
+pub fn extract_tar_gz_matching<F>(archive_path: &Path, filter: F) -> Result<usize>
+where
+    F: FnMut(&Path) -> Option<PathBuf>,
+{
+    let file = File::open(archive_path)
+        .with_context(|| format!("failed to open archive {}", archive_path.display()))?;
+    let decoder = GzDecoder::new(file);
+    extract_tar_reader_matching(decoder, filter)
+}
+
+pub fn extract_single_file_from_tar_gz(
+    archive_path: &Path,
+    target_filename: &str,
+    dest_file: &Path,
+) -> Result<()> {
+    let spinner = extraction_spinner(&format!("Extracting {target_filename}..."));
+    let count = extract_tar_gz_matching(archive_path, |entry_path| {
+        let name = entry_path.file_name()?.to_str()?;
+        if name.eq_ignore_ascii_case(target_filename) {
+            Some(dest_file.to_path_buf())
+        } else {
+            None
+        }
+    });
+    spinner.finish_and_clear();
+    if count? == 0 || !dest_file.is_file() {
+        bail!(
+            "{target_filename} was not found inside {}",
+            archive_path.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn extract_full_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<()> {
+    let spinner = extraction_spinner("Extracting portable Ollama...");
+    let res = (|| -> Result<()> {
+        let file = File::open(archive_path)?;
+        let decoder = GzDecoder::new(file);
+        let mut archive = tar::Archive::new(decoder);
+        archive
+            .unpack(dest_dir)
+            .context("failed to unpack .tgz archive")?;
+        Ok(())
+    })();
+    spinner.finish_and_clear();
+    res
+}
+
+#[cfg(target_os = "linux")]
+fn extract_single_file_via_system_tar(
+    archive_path: &Path,
+    target_filename: &str,
+    dest_file: &Path,
+) -> Result<()> {
+    let spinner = extraction_spinner(&format!("Extracting {target_filename}..."));
+    let tmp = tempfile::tempdir().context("failed to create temp extraction dir")?;
+    let status = Command::new("tar")
+        .arg("-xf")
+        .arg(archive_path)
+        .arg("-C")
+        .arg(tmp.path())
+        .status()
+        .context("failed to run `tar` to extract archive")?;
+    spinner.finish_and_clear();
+    if !status.success() {
+        bail!("`tar` exited with {status} while extracting {target_filename}");
+    }
+    let found = find_file_recursive(tmp.path(), target_filename).with_context(|| {
+        format!(
+            "{target_filename} was not found inside {}",
+            archive_path.display()
+        )
+    })?;
+    if let Some(parent) = dest_file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(&found, dest_file).with_context(|| {
+        format!(
+            "failed to copy extracted {} to {}",
+            found.display(),
+            dest_file.display()
+        )
+    })?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn find_file_recursive(root: &Path, target_filename: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_file_recursive(&path, target_filename) {
+                return Some(found);
+            }
+        } else if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == target_filename)
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
 pub fn ensure_diarization_tools(
     target_bin: &Path,
     seg_model: &Path,
@@ -643,7 +1068,7 @@ pub fn ensure_diarization_tools(
         fs::create_dir_all(&dest_dir)?;
 
         let tag = resolve_sherpa_onnx_latest_tag();
-        let archive_name = sherpa_onnx_windows_archive_name(&tag);
+        let archive_name = sherpa_onnx_archive_name_for_platform(&tag);
         let url = format!("{SHERPA_ONNX_DOWNLOAD_BASE}/{tag}/{archive_name}");
         let archive_path = dest_dir.join(".sherpa-onnx-download.tar.bz2");
 
@@ -652,7 +1077,7 @@ pub fn ensure_diarization_tools(
             let name = entry_path.file_name()?.to_str()?;
             if name.eq_ignore_ascii_case(DIARIZATION_BIN_NAME) {
                 Some(target_bin.to_path_buf())
-            } else if name.to_lowercase().ends_with(".dll") {
+            } else if is_shared_lib_filename(name) {
                 Some(dest_dir.join(name))
             } else {
                 None
@@ -666,6 +1091,7 @@ pub fn ensure_diarization_tools(
                 "downloaded {archive_name} but {DIARIZATION_BIN_NAME} was not found inside the archive"
             );
         }
+        platform::set_executable_permission(target_bin);
     }
 
     if !seg_model.is_file() {
@@ -724,9 +1150,50 @@ pub fn ensure_installed_with_options(
     auto_confirm: bool,
     add_to_path: bool,
 ) -> Result<()> {
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        let _ = (tools_root, auto_confirm, add_to_path);
+        let Ok(exe) = std::env::current_exe() else {
+            return Ok(());
+        };
+        let install_dir = installed_bin_dir(tools_root);
+        let install_bin = installed_exe_path(tools_root);
+        let running_from_install_dir = paths_equal(&exe, &install_bin);
+        let current_proc_path = std::env::var("PATH").unwrap_or_default();
+        let install_dir_on_path = path_contains_dir(&current_proc_path, &install_dir);
+
+        if !running_from_install_dir {
+            let should_install = auto_confirm
+                || Confirm::new()
+                    .with_prompt(format!("Install thoth into '{}'?", install_dir.display()))
+                    .default(true)
+                    .interact()?;
+            if should_install {
+                let installed = install_binary_to_dir(&exe, &install_dir)?;
+                if !auto_confirm {
+                    println!("  ✓ Installed thoth -> {}", installed.display());
+                }
+            }
+        }
+
+        if add_to_path && !install_dir_on_path {
+            let should_add = auto_confirm
+                || Confirm::new()
+                    .with_prompt(format!(
+                        "Add '{}' to your shell PATH (~/.zshrc / ~/.bashrc)?",
+                        install_dir.display()
+                    ))
+                    .default(true)
+                    .interact()?;
+            if should_add {
+                let updated = platform::add_dir_to_unix_shell_path(&install_dir)?;
+                if !auto_confirm && !updated.is_empty() {
+                    println!(
+                        "  ✓ Added {} to shell PATH (open a new terminal to run `thoth` anywhere).",
+                        install_dir.display()
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1153,6 +1620,7 @@ pub fn download_file_with_progress(url: &str, dest: &Path, label: &str) -> Resul
 }
 
 // Flatten all .exe and .dll entries into dest_dir so whisper-cli.exe always finds its runtime DLLs.
+#[cfg(windows)]
 fn extract_flat_binaries(zip_path: &Path, dest_dir: &Path) -> Result<()> {
     let spinner = extraction_spinner("Extracting whisper.cpp binaries...");
     let result = (|| -> Result<()> {
@@ -1223,6 +1691,7 @@ pub fn extract_single_file_by_name(
     Ok(())
 }
 
+#[cfg(windows)]
 fn extract_full_archive(zip_path: &Path, dest_dir: &Path) -> Result<()> {
     let spinner = extraction_spinner("Extracting portable Ollama...");
     let result = (|| -> Result<()> {
@@ -1294,7 +1763,7 @@ mod tests {
     }
 
     #[test]
-    fn selects_windows_amd64_ollama_asset_ignoring_rocm_and_mlx() {
+    fn selects_platform_ollama_asset_ignoring_rocm_and_mlx() {
         let assets = vec![
             ReleaseAsset {
                 name: "ollama-windows-amd64-rocm.zip".to_string(),
@@ -1308,14 +1777,26 @@ mod tests {
                 name: "ollama-windows-amd64.zip".to_string(),
                 browser_download_url: "https://example.com/std.zip".to_string(),
             },
+            ReleaseAsset {
+                name: "ollama-darwin.tgz".to_string(),
+                browser_download_url: "https://example.com/darwin.tgz".to_string(),
+            },
+            ReleaseAsset {
+                name: "ollama-linux-amd64.tar.zst".to_string(),
+                browser_download_url: "https://example.com/linux.tar.zst".to_string(),
+            },
         ];
 
         let pick = select_ollama_asset(&assets);
 
-        assert_eq!(
-            pick.map(|a| a.name.as_str()),
-            Some("ollama-windows-amd64.zip")
-        );
+        let expected = if cfg!(target_os = "macos") {
+            "ollama-darwin.tgz"
+        } else if cfg!(target_os = "linux") {
+            "ollama-linux-amd64.tar.zst"
+        } else {
+            "ollama-windows-amd64.zip"
+        };
+        assert_eq!(pick.map(|a| a.name.as_str()), Some(expected));
     }
 
     #[test]
@@ -1581,6 +2062,57 @@ mod tests {
             Some(
                 "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-win-cuda-12.4.0-x64.zip"
             )
+        );
+    }
+
+    #[test]
+    fn extracts_single_binary_from_tar_gz_archive() {
+        let dir = tempdir().expect("tempdir");
+        let archive_path = dir.path().join("thoth-v0.6.0-linux-x86_64.tar.gz");
+        let out_bin = dir.path().join("out").join("thoth");
+        {
+            let file = File::create(&archive_path).expect("create tar.gz");
+            let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(encoder);
+            let data = b"fake-elf-thoth";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "thoth-v0.6.0-linux-x86_64/thoth", &data[..])
+                .expect("append entry");
+            builder
+                .into_inner()
+                .expect("finish tar")
+                .finish()
+                .expect("finish gz");
+        }
+
+        extract_single_file_from_tar_gz(&archive_path, "thoth", &out_bin).expect("extract");
+        let bytes = fs::read(&out_bin).expect("read extracted");
+
+        assert_eq!(bytes, b"fake-elf-thoth");
+    }
+
+    #[test]
+    fn selects_linux_whisper_tarball_asset() {
+        let assets = vec![
+            ReleaseAsset {
+                name: "whisper-bin-x64.zip".to_string(),
+                browser_download_url: "https://example.com/win.zip".to_string(),
+            },
+            ReleaseAsset {
+                name: "whisper-bin-ubuntu-x64.tar.gz".to_string(),
+                browser_download_url: "https://example.com/linux.tar.gz".to_string(),
+            },
+        ];
+
+        let pick = select_whisper_asset_for_linux(&assets);
+
+        assert_eq!(
+            pick.map(|a| a.name.as_str()),
+            Some("whisper-bin-ubuntu-x64.tar.gz")
         );
     }
 }

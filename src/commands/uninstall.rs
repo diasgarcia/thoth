@@ -1,16 +1,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command as ProcessCommand, Stdio};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::Result;
 
 use crate::config::Config;
-use crate::setup::{
-    find_all_on_path, find_matching_path_entries, is_path_inside, paths_equal,
-    remove_dirs_from_path,
-};
+use crate::platform;
+use crate::setup::{find_all_on_path, is_path_inside, paths_equal};
 use crate::ui::{PanelLine, PinnedScreen, SelectOption};
 use crate::vault::{
     AUDIO_ARCHIVE_DIR_NAME, INDEX_FILE_NAME, QUEUE_DIR_NAME, STOP_FILE_NAME,
@@ -19,18 +16,10 @@ use crate::vault::{
 
 #[cfg(windows)]
 use crate::setup::{
-    has_windows_uninstaller_registration, read_windows_user_env, read_windows_user_path,
-    remove_windows_user_env, unregister_windows_uninstaller, write_windows_user_path,
+    find_matching_path_entries, has_windows_uninstaller_registration, read_windows_user_env,
+    read_windows_user_path, remove_dirs_from_path, remove_windows_user_env,
+    unregister_windows_uninstaller, write_windows_user_path,
 };
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-#[cfg(windows)]
-const DETACHED_CLEANUP_FLAGS: u32 = 0x0000_0200 | 0x0000_0008 | CREATE_NO_WINDOW;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VaultAction {
@@ -83,6 +72,7 @@ struct UninstallInventory {
     vault_notes_count: usize,
     vault_internal_bytes: u64,
     has_vault_internals: bool,
+    #[cfg(windows)]
     path_roots_to_remove: Vec<PathBuf>,
     matching_path_entries: Vec<String>,
     thoth_home_env: Option<String>,
@@ -202,19 +192,27 @@ fn scan_inventory() -> Result<UninstallInventory> {
         };
 
     let current_exe = std::env::current_exe().ok();
-    let default_local_root = dirs::data_local_dir().map(|d| d.join("thoth"));
-    let path_roots_to_remove = collect_candidate_path_roots(
-        &tools_root,
-        default_local_root.as_deref(),
-        current_exe.as_deref(),
-    );
+    #[cfg(windows)]
+    let path_roots_to_remove = {
+        let default_local_root = dirs::data_local_dir().map(|d| d.join("thoth"));
+        collect_candidate_path_roots(
+            &tools_root,
+            default_local_root.as_deref(),
+            current_exe.as_deref(),
+        )
+    };
+    #[cfg(not(windows))]
+    let _ = &current_exe;
 
     #[cfg(windows)]
     let matching_path_entries = read_windows_user_path()
         .map(|p| find_matching_path_entries(&p, &path_roots_to_remove))
         .unwrap_or_default();
-    #[cfg(not(windows))]
-    let matching_path_entries = Vec::new();
+    #[cfg(unix)]
+    let matching_path_entries: Vec<String> = platform::find_unix_shell_rc_with_thoth()
+        .into_iter()
+        .map(|p| p.display().to_string())
+        .collect();
 
     #[cfg(windows)]
     let has_windows_app_entry = has_windows_uninstaller_registration();
@@ -235,6 +233,7 @@ fn scan_inventory() -> Result<UninstallInventory> {
         vault_notes_count,
         vault_internal_bytes,
         has_vault_internals,
+        #[cfg(windows)]
         path_roots_to_remove,
         matching_path_entries,
         thoth_home_env,
@@ -323,7 +322,12 @@ fn prompt_uninstall_plan(
         )));
     }
     if !inv.matching_path_entries.is_empty() {
-        wipe_preview.push(PanelLine::red("  • Windows User PATH & Installed Apps"));
+        let label = if cfg!(windows) {
+            "  • Windows User PATH & Installed Apps"
+        } else {
+            "  • Shell PATH entries (~/.zshrc / ~/.bashrc)"
+        };
+        wipe_preview.push(PanelLine::red(label));
     }
     if inv.vault_exists {
         wipe_preview.push(PanelLine::red(format!(
@@ -492,12 +496,11 @@ fn prompt_custom_plan(
     };
 
     let remove_path = if !inv.matching_path_entries.is_empty() {
-        let Some(v) = screen.confirm_cancellable(
-            "Remove thoth entries from Windows User PATH?",
-            &inv_lines,
-            true,
-        )?
-        else {
+        let prompt = format!(
+            "Remove thoth entries from {}?",
+            platform::path_env_display_name()
+        );
+        let Some(v) = screen.confirm_cancellable(&prompt, &inv_lines, true)? else {
             return Ok(None);
         };
         v
@@ -699,6 +702,21 @@ fn execute_uninstall(
         }
     }
 
+    #[cfg(unix)]
+    if plan.remove_path {
+        match platform::remove_unix_shell_path_entries() {
+            Ok(cleaned) if !cleaned.is_empty() => {
+                let names: Vec<String> = cleaned.iter().map(|p| p.display().to_string()).collect();
+                done_lines.push(PanelLine::green(format!(
+                    "✓ Cleaned shell PATH: {}",
+                    names.join(", ")
+                )));
+            }
+            Ok(_) => {}
+            Err(err) => done_lines.push(PanelLine::red(format!("! PATH error: {err:#}"))),
+        }
+    }
+
     let current_exe = std::env::current_exe().ok();
     let mut outcome = execute_filesystem_cleanup(
         &inv.tools_root,
@@ -733,7 +751,10 @@ fn execute_uninstall(
     summary.extend(done_lines);
     if !outcome.deferred_cleanup_paths.is_empty() {
         summary.push(PanelLine::empty());
-        summary.push(PanelLine::dim("Running thoth.exe will be removed on exit."));
+        summary.push(PanelLine::dim(format!(
+            "Running {} will be removed on exit.",
+            platform::exe_name("thoth")
+        )));
     }
     if plan.remove_path || plan.remove_thoth_home_env {
         summary.push(PanelLine::dim(
@@ -815,34 +836,7 @@ pub fn schedule_deferred_removals(paths: &[PathBuf]) {
 }
 
 fn schedule_deferred_removal(path: &Path) {
-    #[cfg(windows)]
-    {
-        let script = concat!(
-            "Start-Sleep -Milliseconds 600; ",
-            "for ($i = 0; $i -lt 15; $i++) { ",
-            "  if (-not (Test-Path -LiteralPath $env:THOTH_CLEANUP_TARGET)) { break }; ",
-            "  Remove-Item -LiteralPath $env:THOTH_CLEANUP_TARGET -Recurse -Force -ErrorAction SilentlyContinue; ",
-            "  Start-Sleep -Milliseconds 400 ",
-            "}"
-        );
-        let _ = ProcessCommand::new("powershell")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
-            .env("THOTH_CLEANUP_TARGET", path.as_os_str())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(DETACHED_CLEANUP_FLAGS)
-            .spawn();
-    }
-
-    #[cfg(not(windows))]
-    {
-        if path.is_dir() {
-            let _ = fs::remove_dir_all(path);
-        } else {
-            let _ = fs::remove_file(path);
-        }
-    }
+    platform::schedule_deferred_removal(path);
 }
 
 fn stop_running_thoth_processes(tools_root: &Path, vault_dir: &Path) {
@@ -850,45 +844,14 @@ fn stop_running_thoth_processes(tools_root: &Path, vault_dir: &Path) {
 
     if let Ok(Some(active)) = read_active_recording(vault_dir) {
         let _ = fs::write(active.session_dir.join(STOP_FILE_NAME), b"stop");
-        #[cfg(windows)]
-        {
-            let _ = ProcessCommand::new("taskkill")
-                .args(["/F", "/T", "/PID", &active.pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
-        }
+        platform::kill_process_tree(active.pid);
         let _ = clear_active_recording(vault_dir);
         stopped_any = true;
     }
 
-    #[cfg(windows)]
     if tools_root.exists() {
-        let self_pid = std::process::id().to_string();
-        let script = concat!(
-            "$root = $env:THOTH_TOOLS_ROOT.TrimEnd('\\') + '\\'; ",
-            "$self = [int]$env:THOTH_SELF_PID; ",
-            "Get-Process -ErrorAction SilentlyContinue | ",
-            "  Where-Object { $_.Id -ne $self -and $_.Id -ne $PID -and $_.Path -and $_.Path.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase) } | ",
-            "  ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }"
-        );
-        let _ = ProcessCommand::new("powershell")
-            .args(["-NoProfile", "-Command", script])
-            .env("THOTH_TOOLS_ROOT", tools_root.as_os_str())
-            .env("THOTH_SELF_PID", &self_pid)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
+        platform::stop_processes_under_root(tools_root);
         stopped_any = true;
-    }
-
-    #[cfg(not(windows))]
-    {
-        let _ = tools_root;
     }
 
     if stopped_any {

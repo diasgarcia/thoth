@@ -10,20 +10,16 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
+use crate::platform;
 use crate::setup::{
-    ReleaseAsset, download_file_with_progress, extract_single_file_by_name, install_binary_to_dir,
-    installed_bin_dir, installed_exe_path, paths_equal,
+    ReleaseAsset, download_file_with_progress, extract_single_file_by_name,
+    extract_single_file_from_tar_gz, install_binary_to_dir, installed_bin_dir, installed_exe_path,
+    paths_equal,
 };
 use crate::ui::{PanelLine, PinnedScreen, SelectOption, StepItem, StepState};
 
 #[cfg(windows)]
 use crate::setup::{read_windows_user_env, register_windows_uninstaller_with_version};
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const THOTH_LATEST_RELEASE_WEB: &str = "https://github.com/diasgarcia/thoth/releases/latest";
 const THOTH_RELEASE_DOWNLOAD_BASE: &str = "https://github.com/diasgarcia/thoth/releases/download";
@@ -114,10 +110,11 @@ pub fn cleanup_stale_old_binary() {
 }
 
 pub fn old_binary_path(exe: &Path) -> PathBuf {
+    let fallback = platform::exe_name("thoth");
     let mut name = exe
         .file_name()
         .map(|n| n.to_os_string())
-        .unwrap_or_else(|| std::ffi::OsString::from("thoth.exe"));
+        .unwrap_or_else(|| std::ffi::OsString::from(fallback));
     name.push(".old");
     exe.with_file_name(name)
 }
@@ -205,8 +202,7 @@ pub fn parse_version_output(stdout: &str) -> Option<String> {
 pub fn probe_binary_version(exe: &Path) -> Option<String> {
     let mut cmd = ProcessCommand::new(exe);
     cmd.arg("--version");
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    platform::configure_background_cmd(&mut cmd);
     let output = cmd.output().ok()?;
     if !output.status.success() {
         return None;
@@ -346,6 +342,7 @@ pub fn run_update_interactive(screen: &mut PinnedScreen) -> Result<UpdateOutcome
         return Ok(UpdateOutcome::default());
     }
 
+    let thoth_bin = platform::exe_name("thoth");
     let preview = vec![
         PanelLine::gold(format!(
             "Update available: {current} → {}",
@@ -355,7 +352,7 @@ pub fn run_update_interactive(screen: &mut PinnedScreen) -> Result<UpdateOutcome
         PanelLine::normal(format!("Current : {current}")),
         PanelLine::green(format!("Latest  : {}", release.tag_name)),
         PanelLine::empty(),
-        PanelLine::dim("Replaces only thoth.exe safely."),
+        PanelLine::dim(format!("Replaces only {thoth_bin} safely.")),
         PanelLine::dim("Your config, models, and Obsidian notes stay intact."),
     ];
     let confirm_options = [
@@ -373,7 +370,7 @@ pub fn run_update_interactive(screen: &mut PinnedScreen) -> Result<UpdateOutcome
 
     let mut steps = vec![
         StepItem::pending(format!("Found latest release {}", release.tag_name)),
-        StepItem::pending("Download & extract new thoth.exe"),
+        StepItem::pending(format!("Download & extract new {thoth_bin}")),
         StepItem::pending("Replace binary & update version metadata"),
     ];
     steps[0].state = StepState::Done;
@@ -390,13 +387,8 @@ pub fn run_update_interactive(screen: &mut PinnedScreen) -> Result<UpdateOutcome
     let exe_dir = current_exe
         .parent()
         .context("failed to resolve executable directory")?;
-    let zip_path = exe_dir.join(".thoth-update.zip");
-    let new_exe = exe_dir.join(".thoth-update.exe");
-
-    download_file_with_progress(&asset.browser_download_url, &zip_path, &asset.name)?;
-    let extract_res = extract_single_file_by_name(&zip_path, "thoth.exe", &new_exe);
-    let _ = fs::remove_file(&zip_path);
-    extract_res?;
+    let new_exe = exe_dir.join(format!(".thoth-update{}", platform::EXE_SUFFIX));
+    download_and_extract_release_binary(asset, exe_dir, &new_exe)?;
     steps[1].state = StepState::Done;
 
     steps[2].state = StepState::Active;
@@ -431,6 +423,31 @@ pub fn run_update_interactive(screen: &mut PinnedScreen) -> Result<UpdateOutcome
     })
 }
 
+fn download_and_extract_release_binary(
+    asset: &ReleaseAsset,
+    exe_dir: &Path,
+    new_exe: &Path,
+) -> Result<()> {
+    let bin_name = platform::exe_name("thoth");
+    let is_tar_gz = asset.name.to_lowercase().ends_with(".tar.gz");
+    let archive_path = exe_dir.join(if is_tar_gz {
+        ".thoth-update.tar.gz"
+    } else {
+        ".thoth-update.zip"
+    });
+
+    download_file_with_progress(&asset.browser_download_url, &archive_path, &asset.name)?;
+    let extract_res = if is_tar_gz {
+        extract_single_file_from_tar_gz(&archive_path, &bin_name, new_exe)
+    } else {
+        extract_single_file_by_name(&archive_path, &bin_name, new_exe)
+    };
+    let _ = fs::remove_file(&archive_path);
+    extract_res?;
+    platform::set_executable_permission(new_exe);
+    Ok(())
+}
+
 fn download_and_install_release(release: &ThothRelease) -> Result<UpdateOutcome> {
     let asset = select_thoth_release_asset(&release.assets).with_context(|| {
         format!(
@@ -442,13 +459,8 @@ fn download_and_install_release(release: &ThothRelease) -> Result<UpdateOutcome>
     let exe_dir = current_exe
         .parent()
         .context("failed to resolve executable directory")?;
-    let zip_path = exe_dir.join(".thoth-update.zip");
-    let new_exe = exe_dir.join(".thoth-update.exe");
-
-    download_file_with_progress(&asset.browser_download_url, &zip_path, &asset.name)?;
-    let extract_res = extract_single_file_by_name(&zip_path, "thoth.exe", &new_exe);
-    let _ = fs::remove_file(&zip_path);
-    extract_res?;
+    let new_exe = exe_dir.join(format!(".thoth-update{}", platform::EXE_SUFFIX));
+    download_and_extract_release_binary(asset, exe_dir, &new_exe)?;
 
     let backup = swap_binary(&current_exe, &new_exe)?;
     let tools_root = resolve_installed_tools_root();
