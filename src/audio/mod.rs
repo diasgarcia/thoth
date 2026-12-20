@@ -1,6 +1,12 @@
 #[cfg(windows)]
 pub mod wasapi_capture;
 
+#[cfg(target_os = "linux")]
+pub mod linux_capture;
+
+#[cfg(target_os = "macos")]
+pub mod macos_capture;
+
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -147,8 +153,8 @@ pub fn compress_wav_to_ogg(ffmpeg_bin: &Path, wav_path: &Path, ogg_path: &Path) 
         fs::create_dir_all(parent)?;
     }
 
-    let output = Command::new(ffmpeg_bin)
-        .args(["-y", "-i"])
+    let mut cmd = Command::new(ffmpeg_bin);
+    cmd.args(["-y", "-i"])
         .arg(wav_path)
         .args([
             "-c:a",
@@ -160,7 +166,9 @@ pub fn compress_wav_to_ogg(ffmpeg_bin: &Path, wav_path: &Path, ogg_path: &Path) 
             "-application",
             "voip",
         ])
-        .arg(ogg_path)
+        .arg(ogg_path);
+    crate::platform::configure_background_cmd(&mut cmd);
+    let output = cmd
         .output()
         .with_context(|| format!("failed to launch ffmpeg at {}", ffmpeg_bin.display()))?;
 
@@ -186,11 +194,7 @@ pub fn decode_ogg_to_wav_16k(ffmpeg_bin: &Path, ogg_path: &Path, wav_path: &Path
         .args(["-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
         .arg(wav_path);
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
+    crate::platform::configure_background_cmd(&mut cmd);
 
     let output = cmd
         .output()
@@ -213,10 +217,18 @@ pub fn record_session_until_stop(session_dir: &Path) -> Result<()> {
     {
         wasapi_capture::record_dual_tracks(session_dir)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_capture::record_dual_tracks(session_dir)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_capture::record_dual_tracks(session_dir)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = session_dir;
-        bail!("WASAPI audio capture is only supported on Windows")
+        bail!("audio capture is not supported on this operating system")
     }
 }
 

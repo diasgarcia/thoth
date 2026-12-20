@@ -16,6 +16,7 @@ use crate::commands::update::{
     current_version_tag, run_update_interactive, spawn_background_update_check,
 };
 use crate::config::{Config, LlmProvider, run_setup_wizard};
+use crate::platform;
 use crate::ui::{PanelLine, PinnedScreen, SelectOption, SelectOutcome, StepItem, StepState};
 use crate::vault::index::VaultIndex;
 use crate::vault::markdown::format_duration;
@@ -225,8 +226,14 @@ fn build_main_menu_preview(
                     PanelLine::normal(format!("Current : {cur}")),
                     PanelLine::green(format!("Latest  : {latest}")),
                     PanelLine::empty(),
-                    PanelLine::dim("Downloads the latest Windows release from GitHub"),
-                    PanelLine::dim("and replaces thoth.exe safely (keeps config & notes)."),
+                    PanelLine::dim(format!(
+                        "Downloads the latest {} release from GitHub",
+                        platform::os_display_name()
+                    )),
+                    PanelLine::dim(format!(
+                        "and replaces {} safely (keeps config & notes).",
+                        platform::exe_name("thoth")
+                    )),
                 ]
             } else {
                 vec![
@@ -395,8 +402,10 @@ fn build_main_menu_preview(
         MainMenuAction::Uninstall => vec![
             PanelLine::red("Interactive Uninstaller"),
             PanelLine::empty(),
-            PanelLine::dim("Remove tools, models, config, User PATH,"),
-            PanelLine::dim("and Windows Installed Apps registration."),
+            PanelLine::dim(format!(
+                "Remove tools, models, config, and {}.",
+                platform::path_env_display_name()
+            )),
             PanelLine::empty(),
             PanelLine::green("Your Obsidian notes are kept safe by default."),
         ],

@@ -1,79 +1,11 @@
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::terminal;
 
 const ASCII_BANNER: &str = include_str!("../assets/banner.txt");
-
-#[cfg(windows)]
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Coord {
-    x: i16,
-    y: i16,
-}
-
-#[cfg(windows)]
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct SmallRect {
-    left: i16,
-    top: i16,
-    right: i16,
-    bottom: i16,
-}
-
-#[cfg(windows)]
-#[repr(C)]
-struct ConsoleScreenBufferInfo {
-    dw_size: Coord,
-    dw_cursor_position: Coord,
-    w_attributes: u16,
-    sr_window: SmallRect,
-    dw_maximum_window_size: Coord,
-}
-
-#[cfg(windows)]
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct KeyEventRecord {
-    b_key_down: i32,
-    w_repeat_count: u16,
-    w_virtual_key_code: u16,
-    w_virtual_scan_code: u16,
-    unicode_char: u16,
-    dw_control_key_state: u32,
-}
-
-#[cfg(windows)]
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct InputRecord {
-    event_type: u16,
-    _pad: u16,
-    key_event: KeyEventRecord,
-}
-
-#[cfg(windows)]
-const _: () = assert!(std::mem::size_of::<InputRecord>() == 20);
-
-#[cfg(windows)]
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetStdHandle(n_std_handle: u32) -> isize;
-    fn GetConsoleMode(h_console_handle: isize, lp_mode: *mut u32) -> i32;
-    fn SetConsoleMode(h_console_handle: isize, dw_mode: u32) -> i32;
-    fn GetConsoleScreenBufferInfo(
-        h_console_output: isize,
-        lp_console_screen_buffer_info: *mut ConsoleScreenBufferInfo,
-    ) -> i32;
-    fn ReadConsoleInputW(
-        h_console_input: isize,
-        lp_buffer: *mut InputRecord,
-        n_length: u32,
-        lp_number_of_events_read: *mut u32,
-    ) -> i32;
-    fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineStyle {
@@ -378,7 +310,6 @@ impl PinnedScreen {
         }
         let mut selected = default_idx.min(labels.len() - 1);
 
-        #[cfg(windows)]
         if self.ansi_enabled && has_interactive_console_input() {
             let _raw = RawInputGuard::enter();
             let _cursor = CursorGuard::hide(true);
@@ -427,7 +358,8 @@ impl PinnedScreen {
                     let _ = write!(out, "\x1b]0;thoth — {}\x07\x1b[2J\x1b[3J", self.subtitle);
                     self.initialized = true;
                 }
-                let _ = write!(out, "\x1b[H{frame}\x1b[K\n{footer}\x1b[J");
+                let payload = format!("\x1b[H{frame}\x1b[K\n{footer}\x1b[J");
+                let _ = write!(out, "{}", to_raw_crlf(&payload));
                 let _ = out.flush();
 
                 let key = match refresh_ms {
@@ -453,10 +385,7 @@ impl PinnedScreen {
             }
         }
 
-        #[cfg(not(windows))]
-        let _ = (refresh_ms, &mut should_reload);
-
-        // Fallback for non-Windows or redirected stdin.
+        // Fallback for redirected stdin / non-interactive terminals.
         let panel = build_panel(selected);
         self.render_panel(&panel);
         let pick = dialoguer::Select::new()
@@ -482,7 +411,6 @@ impl PinnedScreen {
         let mut selected = 0usize;
         let mut checked = vec![false; labels.len()];
 
-        #[cfg(windows)]
         if self.ansi_enabled && has_interactive_console_input() {
             let _raw = RawInputGuard::enter();
             let _cursor = CursorGuard::hide(true);
@@ -525,7 +453,8 @@ impl PinnedScreen {
                     let _ = write!(out, "\x1b]0;thoth — {}\x07\x1b[2J\x1b[3J", self.subtitle);
                     self.initialized = true;
                 }
-                let _ = write!(out, "\x1b[H{frame}\x1b[K\n{menu}\x1b[J");
+                let payload = format!("\x1b[H{frame}\x1b[K\n{menu}\x1b[J");
+                let _ = write!(out, "{}", to_raw_crlf(&payload));
                 let _ = out.flush();
 
                 let key = read_nav_key()?;
@@ -537,7 +466,7 @@ impl PinnedScreen {
             }
         }
 
-        // Fallback for non-Windows or redirected stdin.
+        // Fallback for redirected stdin / non-interactive terminals.
         let panel = build_panel(selected, &checked);
         self.render_panel(&panel);
         let picked = dialoguer::MultiSelect::new()
@@ -571,7 +500,6 @@ impl PinnedScreen {
         allow_empty: bool,
         secret: bool,
     ) -> Result<Option<String>> {
-        #[cfg(windows)]
         if self.ansi_enabled && has_interactive_console_input() {
             let _raw = RawInputGuard::enter();
             let mut buf = String::new();
@@ -611,11 +539,11 @@ impl PinnedScreen {
                 let hint_line = validation_hint
                     .map(|msg| format!("\n  \x1b[31m{msg}\x1b[0m\x1b[K"))
                     .unwrap_or_default();
-                let _ = write!(
-                    out,
+                let payload = format!(
                     "\x1b[H{frame}\x1b[K\n  \x1b[2m{}\x1b[0m\x1b[K\n  \x1b[1;36m❯\x1b[0m {visible_input}\x1b[K{hint_line}\x1b[J",
                     truncate_chars(&header, max_cols.saturating_sub(2))
                 );
+                let _ = write!(out, "{}", to_raw_crlf(&payload));
                 let _ = out.flush();
 
                 let ev = read_input_event()?;
@@ -632,7 +560,7 @@ impl PinnedScreen {
             }
         }
 
-        // Fallback for non-Windows or redirected stdin.
+        // Fallback for redirected stdin / non-interactive terminals.
         self.render_panel(panel);
         if secret {
             let val = dialoguer::Password::new()
@@ -651,7 +579,6 @@ impl PinnedScreen {
     }
 
     pub fn wait_enter_to_continue(&self, prompt: &str) {
-        #[cfg(windows)]
         if self.ansi_enabled && has_interactive_console_input() {
             let _raw = RawInputGuard::enter();
             let _cursor = CursorGuard::hide(true);
@@ -876,216 +803,112 @@ fn tail_chars(s: &str, max_chars: usize) -> String {
     s.chars().skip(skip).collect()
 }
 
-#[cfg(windows)]
-struct RawInputGuard {
-    handle: isize,
-    original_mode: Option<u32>,
+// POSIX raw mode disables OPOST newline-to-CRLF translation, so convert '\n'
+// explicitly before writing frames while raw mode is active.
+fn to_raw_crlf(s: &str) -> String {
+    s.replace('\n', "\r\n")
 }
 
-#[cfg(windows)]
+struct RawInputGuard {
+    active: bool,
+}
+
 impl RawInputGuard {
     fn enter() -> Self {
-        const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
-        const INVALID_HANDLE_VALUE: isize = -1;
-        const ENABLE_PROCESSED_INPUT: u32 = 0x0001;
-
-        // SAFETY: Standard Win32 console mode query/update on stdin handle.
-        unsafe {
-            let handle = GetStdHandle(STD_INPUT_HANDLE);
-            if handle == 0 || handle == INVALID_HANDLE_VALUE {
-                return Self {
-                    handle: 0,
-                    original_mode: None,
-                };
-            }
-            let mut mode = 0u32;
-            if GetConsoleMode(handle, &mut mode) == 0 {
-                return Self {
-                    handle: 0,
-                    original_mode: None,
-                };
-            }
-            let _ = SetConsoleMode(handle, mode & !ENABLE_PROCESSED_INPUT);
-            Self {
-                handle,
-                original_mode: Some(mode),
-            }
-        }
+        let active = terminal::enable_raw_mode().is_ok();
+        Self { active }
     }
 }
 
-#[cfg(windows)]
 impl Drop for RawInputGuard {
     fn drop(&mut self) {
-        if let Some(mode) = self.original_mode {
-            // SAFETY: Restores the original Win32 console input mode saved in enter().
-            unsafe {
-                let _ = SetConsoleMode(self.handle, mode);
-            }
+        if self.active {
+            let _ = terminal::disable_raw_mode();
         }
     }
 }
 
-#[cfg(windows)]
-fn read_input_event() -> Result<InputEvent> {
-    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
-    const KEY_EVENT: u16 = 0x0001;
-    const VK_BACK: u16 = 0x08;
-    const VK_RETURN: u16 = 0x0D;
-    const VK_ESCAPE: u16 = 0x1B;
-    const VK_C: u16 = 0x43;
-    const VK_U: u16 = 0x55;
-    const CTRL_MASK: u32 = 0x0008 | 0x0004;
-
-    // SAFETY: Standard Win32 console input read on stdin handle.
-    unsafe {
-        let handle = GetStdHandle(STD_INPUT_HANDLE);
-        let mut high_surrogate: Option<u16> = None;
-
-        loop {
-            let mut record = std::mem::zeroed::<InputRecord>();
-            let mut read = 0u32;
-            if ReadConsoleInputW(handle, &mut record, 1, &mut read) == 0 {
-                bail!("failed to read console input");
-            }
-            if read == 0 || record.event_type != KEY_EVENT || record.key_event.b_key_down == 0 {
-                continue;
-            }
-            let vk = record.key_event.w_virtual_key_code;
-            let ctrl = (record.key_event.dw_control_key_state & CTRL_MASK) != 0;
-            let u16_ch = record.key_event.unicode_char;
-
-            if ctrl && vk == VK_C {
-                return Ok(InputEvent::Cancel);
-            }
-            if ctrl && (vk == VK_U || vk == VK_BACK) {
-                return Ok(InputEvent::ClearLine);
-            }
-            match vk {
-                VK_ESCAPE => return Ok(InputEvent::Cancel),
-                VK_RETURN => return Ok(InputEvent::Submit),
-                VK_BACK => return Ok(InputEvent::Backspace),
-                _ => {}
-            }
-            if u16_ch == 0 {
-                continue;
-            }
-            if (0xD800..=0xDBFF).contains(&u16_ch) {
-                high_surrogate = Some(u16_ch);
-                continue;
-            }
-            if let Some(hi) = high_surrogate.take() {
-                if (0xDC00..=0xDFFF).contains(&u16_ch)
-                    && let Some(Ok(ch)) = char::decode_utf16([hi, u16_ch]).next()
-                {
-                    return Ok(InputEvent::Char(ch));
-                }
-                continue;
-            }
-            if let Some(ch) = char::from_u32(u32::from(u16_ch))
-                && !ch.is_control()
-            {
-                return Ok(InputEvent::Char(ch));
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
 fn has_interactive_console_input() -> bool {
-    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
-    const INVALID_HANDLE_VALUE: isize = -1;
+    io::stdin().is_terminal() && io::stdout().is_terminal()
+}
 
-    // SAFETY: Standard Win32 console handle/mode query on stdin.
-    unsafe {
-        let handle = GetStdHandle(STD_INPUT_HANDLE);
-        if handle == 0 || handle == INVALID_HANDLE_VALUE {
-            return false;
-        }
-        let mut mode = 0u32;
-        GetConsoleMode(handle, &mut mode) != 0
+fn map_key_to_nav(key: KeyEvent) -> Option<NavKey> {
+    if key.kind == KeyEventKind::Release {
+        return None;
+    }
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
+        return Some(NavKey::Interrupt);
+    }
+    if ctrl {
+        return None;
+    }
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k' | 'K' | 'w' | 'W') => Some(NavKey::Up),
+        KeyCode::Down | KeyCode::Char('j' | 'J' | 's' | 'S') => Some(NavKey::Down),
+        KeyCode::Char(' ') => Some(NavKey::Space),
+        KeyCode::Char('a' | 'A') => Some(NavKey::ToggleAll),
+        KeyCode::Enter => Some(NavKey::Enter),
+        KeyCode::Esc => Some(NavKey::Escape),
+        _ => None,
     }
 }
 
-#[cfg(windows)]
+fn map_key_to_input(key: KeyEvent) -> Option<InputEvent> {
+    if key.kind == KeyEventKind::Release {
+        return None;
+    }
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
+        return Some(InputEvent::Cancel);
+    }
+    if ctrl && matches!(key.code, KeyCode::Char('u' | 'U') | KeyCode::Backspace) {
+        return Some(InputEvent::ClearLine);
+    }
+    match key.code {
+        KeyCode::Esc => Some(InputEvent::Cancel),
+        KeyCode::Enter => Some(InputEvent::Submit),
+        KeyCode::Backspace => Some(InputEvent::Backspace),
+        KeyCode::Char(ch) if !ctrl && !ch.is_control() => Some(InputEvent::Char(ch)),
+        _ => None,
+    }
+}
+
+fn read_input_event() -> Result<InputEvent> {
+    loop {
+        if let Event::Key(key) = event::read()?
+            && let Some(ev) = map_key_to_input(key)
+        {
+            return Ok(ev);
+        }
+    }
+}
+
 fn poll_nav_key(timeout_ms: u32) -> Result<Option<NavKey>> {
-    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
-    const WAIT_OBJECT_0: u32 = 0x0000_0000;
-
-    let deadline =
-        std::time::Instant::now() + std::time::Duration::from_millis(u64::from(timeout_ms));
-    // SAFETY: Standard Win32 console wait/read on stdin handle.
-    unsafe {
-        let handle = GetStdHandle(STD_INPUT_HANDLE);
-        loop {
-            let remaining = deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .as_millis() as u32;
-            if WaitForSingleObject(handle, remaining) != WAIT_OBJECT_0 {
-                return Ok(None);
-            }
-            if let Some(key) = try_read_single_nav_event(handle)? {
-                return Ok(Some(key));
-            }
-            if std::time::Instant::now() >= deadline {
-                return Ok(None);
-            }
+    let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !event::poll(remaining)? {
+            return Ok(None);
+        }
+        if let Event::Key(key) = event::read()?
+            && let Some(nav) = map_key_to_nav(key)
+        {
+            return Ok(Some(nav));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
         }
     }
 }
 
-#[cfg(windows)]
 fn read_nav_key() -> Result<NavKey> {
-    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
-
-    // SAFETY: Reading Win32 console input events from stdin handle.
-    unsafe {
-        let handle = GetStdHandle(STD_INPUT_HANDLE);
-        loop {
-            if let Some(key) = try_read_single_nav_event(handle)? {
-                return Ok(key);
-            }
+    loop {
+        if let Event::Key(key) = event::read()?
+            && let Some(nav) = map_key_to_nav(key)
+        {
+            return Ok(nav);
         }
-    }
-}
-
-#[cfg(windows)]
-unsafe fn try_read_single_nav_event(handle: isize) -> Result<Option<NavKey>> {
-    const KEY_EVENT: u16 = 0x0001;
-    const VK_RETURN: u16 = 0x0D;
-    const VK_ESCAPE: u16 = 0x1B;
-    const VK_SPACE: u16 = 0x20;
-    const VK_UP: u16 = 0x26;
-    const VK_DOWN: u16 = 0x28;
-    const VK_A: u16 = 0x41;
-    const VK_C: u16 = 0x43;
-    const VK_J: u16 = 0x4A;
-    const VK_K: u16 = 0x4B;
-    const VK_S: u16 = 0x53;
-    const VK_W: u16 = 0x57;
-    const CTRL_MASK: u32 = 0x0008 | 0x0004;
-
-    let mut record = unsafe { std::mem::zeroed::<InputRecord>() };
-    let mut read = 0u32;
-    if unsafe { ReadConsoleInputW(handle, &mut record, 1, &mut read) } == 0 {
-        bail!("failed to read console input");
-    }
-    if read == 0 || record.event_type != KEY_EVENT || record.key_event.b_key_down == 0 {
-        return Ok(None);
-    }
-    let vk = record.key_event.w_virtual_key_code;
-    let ctrl = (record.key_event.dw_control_key_state & CTRL_MASK) != 0;
-    if ctrl && vk == VK_C {
-        return Ok(Some(NavKey::Interrupt));
-    }
-    match vk {
-        VK_UP | VK_K | VK_W => Ok(Some(NavKey::Up)),
-        VK_DOWN | VK_J | VK_S => Ok(Some(NavKey::Down)),
-        VK_SPACE => Ok(Some(NavKey::Space)),
-        VK_A => Ok(Some(NavKey::ToggleAll)),
-        VK_RETURN => Ok(Some(NavKey::Enter)),
-        VK_ESCAPE => Ok(Some(NavKey::Escape)),
-        _ => Ok(None),
     }
 }
 
@@ -1193,60 +1016,17 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
 }
 
 fn console_width() -> Option<usize> {
-    #[cfg(windows)]
-    {
-        const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
-        const INVALID_HANDLE_VALUE: isize = -1;
-
-        // SAFETY: Standard Win32 console screen buffer query on stdout.
-        unsafe {
-            let handle = GetStdHandle(STD_OUTPUT_HANDLE);
-            if handle == 0 || handle == INVALID_HANDLE_VALUE {
-                return None;
-            }
-            let mut info = std::mem::zeroed::<ConsoleScreenBufferInfo>();
-            if GetConsoleScreenBufferInfo(handle, &mut info) == 0 {
-                return None;
-            }
-            let cols = info.sr_window.right - info.sr_window.left + 1;
-            if cols > 0 { Some(cols as usize) } else { None }
-        }
-    }
-
-    #[cfg(not(windows))]
-    {
-        None
-    }
+    terminal::size()
+        .ok()
+        .map(|(cols, _)| usize::from(cols))
+        .filter(|&c| c > 0)
 }
 
 pub fn enable_ansi_support() -> bool {
-    #[cfg(windows)]
-    {
-        const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
-        const INVALID_HANDLE_VALUE: isize = -1;
-        const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
-
-        // SAFETY: Standard Win32 console handle/mode queries on stdout.
-        unsafe {
-            let handle = GetStdHandle(STD_OUTPUT_HANDLE);
-            if handle == 0 || handle == INVALID_HANDLE_VALUE {
-                return false;
-            }
-            let mut mode = 0u32;
-            if GetConsoleMode(handle, &mut mode) == 0 {
-                return false;
-            }
-            if mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING != 0 {
-                return true;
-            }
-            SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
-        }
+    if !io::stdout().is_terminal() {
+        return false;
     }
-
-    #[cfg(not(windows))]
-    {
-        true
-    }
+    crossterm::execute!(io::stdout(), crossterm::style::ResetColor).is_ok()
 }
 
 #[cfg(test)]
@@ -1389,5 +1169,27 @@ mod tests {
                 "you can run thoth from any terminal?",
             ]
         );
+    }
+
+    #[test]
+    fn maps_crossterm_keys_ignoring_release_events() {
+        let press_up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+        let release_up =
+            KeyEvent::new_with_kind(KeyCode::Up, KeyModifiers::NONE, KeyEventKind::Release);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        let accent = KeyEvent::new(KeyCode::Char('ç'), KeyModifiers::NONE);
+
+        let nav_press = map_key_to_nav(press_up);
+        let nav_release = map_key_to_nav(release_up);
+        let nav_interrupt = map_key_to_nav(ctrl_c);
+        let input_clear = map_key_to_input(ctrl_u);
+        let input_char = map_key_to_input(accent);
+
+        assert_eq!(nav_press, Some(NavKey::Up));
+        assert_eq!(nav_release, None);
+        assert_eq!(nav_interrupt, Some(NavKey::Interrupt));
+        assert_eq!(input_clear, Some(InputEvent::ClearLine));
+        assert_eq!(input_char, Some(InputEvent::Char('ç')));
     }
 }

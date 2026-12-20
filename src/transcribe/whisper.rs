@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use indicatif::{ProgressBar, ProgressStyle};
 use serde::Deserialize;
 
+use crate::platform;
 use crate::transcribe::{Segment, Transcriber};
 
 pub struct WhisperCliTranscriber {
@@ -150,6 +151,11 @@ impl Transcriber for WhisperCliTranscriber {
                 .arg("--vad-speech-pad-ms")
                 .arg("100");
         }
+
+        if let Some(bin_dir) = self.whisper_bin.parent().filter(|p| p.is_dir()) {
+            platform::configure_shared_lib_env(&mut cmd, bin_dir);
+        }
+        platform::configure_background_cmd(&mut cmd);
 
         let mut child = cmd
             .stdout(Stdio::null())

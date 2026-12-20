@@ -1,6 +1,5 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command as ProcessCommand;
 
 use anyhow::{Context, Result, bail};
 use dialoguer::{Confirm, Input, Password, Select};
@@ -9,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::llm::Summarizer;
 use crate::llm::ollama::OllamaClient;
 use crate::llm::openai_compat::OpenAiCompatClient;
+use crate::platform;
 #[cfg(windows)]
 use crate::setup::write_windows_user_env;
 use crate::setup::{
@@ -131,8 +131,8 @@ impl Config {
     }
 
     pub fn default_ollama_bin() -> PathBuf {
-        find_on_path("ollama.exe")
-            .unwrap_or_else(|| Self::default_tools_root().join("ollama").join("ollama.exe"))
+        let exe = platform::exe_name("ollama");
+        find_on_path(&exe).unwrap_or_else(|| Self::default_tools_root().join("ollama").join(exe))
     }
 
     pub fn default_diarization_bin() -> PathBuf {
@@ -162,16 +162,19 @@ impl Config {
     }
 
     pub fn defaults_for_tools_root(tools: &Path) -> Self {
+        let whisper_exe = platform::exe_name("whisper-cli");
+        let ffmpeg_exe = platform::exe_name("ffmpeg");
+        let ollama_exe = platform::exe_name("ollama");
         Self {
             config_version: CURRENT_CONFIG_VERSION,
             vault_dir: Self::default_vault_dir(),
-            whisper_bin: tools.join("whisper").join("whisper-cli.exe"),
+            whisper_bin: tools.join("whisper").join(whisper_exe),
             whisper_model: tools.join("models").join(DEFAULT_WHISPER_MODEL),
             whisper_vad_model: Some(tools.join("models").join(DEFAULT_WHISPER_VAD_MODEL)),
             whisper_language: DEFAULT_LANGUAGE.to_string(),
-            ffmpeg_bin: tools.join("bin").join("ffmpeg.exe"),
-            ollama_bin: find_on_path("ollama.exe")
-                .unwrap_or_else(|| tools.join("ollama").join("ollama.exe")),
+            ffmpeg_bin: tools.join("bin").join(ffmpeg_exe),
+            ollama_bin: find_on_path(&ollama_exe)
+                .unwrap_or_else(|| tools.join("ollama").join(ollama_exe)),
             llm_provider: LlmProvider::Ollama,
             llm_base_url: DEFAULT_OLLAMA_URL.to_string(),
             llm_model: DEFAULT_OLLAMA_MODEL.to_string(),
@@ -249,28 +252,24 @@ impl Config {
 }
 
 pub fn detect_nvidia_gpu() -> Option<GpuInfo> {
-    let output = ProcessCommand::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,memory.total",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_nvidia_smi_line(stdout.lines().next()?)
+    platform::detect_nvidia_gpu()
 }
 
 pub fn parse_nvidia_smi_line(line: &str) -> Option<GpuInfo> {
-    let mut parts = line.split(',');
-    let name = parts.next()?.trim().to_string();
-    let vram_mib = parts.next()?.trim().parse::<u64>().ok()?;
-    if name.is_empty() {
-        return None;
+    platform::parse_nvidia_smi_line(line)
+}
+
+fn gpu_acceleration_label(gpu: Option<&GpuInfo>) -> &'static str {
+    if gpu.is_none() {
+        return "CPU";
     }
-    Some(GpuInfo { name, vram_mib })
+    if cfg!(target_os = "macos") {
+        "Metal GPU"
+    } else if cfg!(windows) {
+        "CUDA GPU"
+    } else {
+        "Linux GPU/CPU"
+    }
 }
 
 pub fn recommended_ollama_model(gpu: Option<&GpuInfo>) -> &'static str {
@@ -303,13 +302,18 @@ pub fn run_setup_wizard(
     mut screen: Option<&mut PinnedScreen>,
 ) -> Result<Option<Config>> {
     let base = existing.cloned().unwrap_or_else(Config::defaults);
-    let gpu = detect_nvidia_gpu();
+    let gpu = platform::detect_hardware_gpu();
 
     if existing.is_none() {
         let tools_root = Config::default_tools_root();
-        let flavor = if gpu.is_some() { "CUDA GPU" } else { "CPU" };
+        let flavor = gpu_acceleration_label(gpu.as_ref());
         let rec_whisper = recommended_whisper_model(gpu.as_ref());
         let rec_ollama = recommended_ollama_model(gpu.as_ref());
+        let path_summary = if cfg!(windows) {
+            "Windows User PATH + Apps"
+        } else {
+            "Shell PATH (~/.zshrc / ~/.bashrc)"
+        };
 
         let express_preview = vec![
             PanelLine::gold("Express install (recommended)"),
@@ -320,7 +324,7 @@ pub fn run_setup_wizard(
                 "  • Binary  : {}",
                 tools_root.join("bin").display()
             )),
-            PanelLine::normal("  • PATH    : Windows User PATH + Apps"),
+            PanelLine::normal(format!("  • PATH    : {path_summary}")),
             PanelLine::normal(format!("  • Vault   : {}", base.vault_dir.display())),
             PanelLine::normal(format!("  • Whisper : {flavor} + {rec_whisper}")),
             PanelLine::normal("  • VAD     : Silero v6.2.0 + FFmpeg"),
@@ -491,7 +495,7 @@ fn run_express_setup(
 ) -> Result<Option<Config>> {
     let default_tools = Config::default_tools_root();
     let default_tools_str = default_tools.to_string_lossy().to_string();
-    let flavor = if gpu.is_some() { "CUDA GPU" } else { "CPU" };
+    let flavor = gpu_acceleration_label(gpu);
     let whisper_filename = recommended_whisper_model(gpu);
     let ollama_model = recommended_ollama_model(gpu).to_string();
 
@@ -536,22 +540,30 @@ fn run_express_setup(
     };
     let vault_dir = PathBuf::from(vault_str.trim());
 
+    let path_env_name = platform::path_env_display_name();
     let path_panel = vec![
-        PanelLine::gold("Express Setup — Windows User PATH"),
+        PanelLine::gold(format!("Express Setup — {path_env_name}")),
         PanelLine::empty(),
         PanelLine::normal(format!("Install : {}", tools_root.display())),
         PanelLine::normal(format!("Vault   : {}", vault_dir.display())),
         PanelLine::empty(),
         PanelLine::dim("Lets you run `thoth` from any terminal window."),
     ];
-    let path_choices = vec![
-        "Yes — add to Windows User PATH (recommended)".to_string(),
-        "No — Start Menu shortcut only".to_string(),
-    ];
+    let path_choices = if cfg!(windows) {
+        vec![
+            "Yes — add to Windows User PATH (recommended)".to_string(),
+            "No — Start Menu shortcut only".to_string(),
+        ]
+    } else {
+        vec![
+            "Yes — add to shell PATH (~/.zshrc / ~/.bashrc) (recommended)".to_string(),
+            "No — install binary only (no PATH changes)".to_string(),
+        ]
+    };
     let Some(path_pick) = prompt_select(
         &mut screen,
         &path_panel,
-        "Add thoth to Windows User PATH?",
+        &format!("Add thoth to {path_env_name}?"),
         &path_choices,
         0,
     )?
@@ -565,19 +577,23 @@ fn run_express_setup(
     let whisper_model = models_dir.join(whisper_filename);
     let vad_path = models_dir.join(DEFAULT_WHISPER_VAD_MODEL);
 
+    let path_plan_text = if cfg!(windows) {
+        if add_to_path {
+            "Windows User PATH + Start Menu"
+        } else {
+            "Start Menu shortcut only (no PATH)"
+        }
+    } else if add_to_path {
+        "Shell PATH (~/.zshrc / ~/.bashrc)"
+    } else {
+        "Binary only (no PATH)"
+    };
     let plan_panel = vec![
         PanelLine::bold("Express installation plan"),
         PanelLine::empty(),
         PanelLine::normal(format!("Install : {}", tools_root.display())),
         PanelLine::normal(format!("Vault   : {}", vault_dir.display())),
-        PanelLine::normal(format!(
-            "PATH    : {}",
-            if add_to_path {
-                "Windows User PATH + Start Menu"
-            } else {
-                "Start Menu shortcut only (no PATH)"
-            }
-        )),
+        PanelLine::normal(format!("PATH    : {path_plan_text}")),
         PanelLine::normal(format!("Whisper : {flavor} + {whisper_filename}")),
         PanelLine::normal("VAD     : Silero v6.2.0"),
         PanelLine::normal("Diarize : ONNX (PyAnnote 3.0 + WeSpeaker)"),
@@ -600,10 +616,17 @@ fn run_express_setup(
         let _ = write_windows_user_env("THOTH_HOME", &tools_root.to_string_lossy());
     }
 
-    let path_step_label = if add_to_path {
-        "Install thoth.exe, Start Menu & User PATH"
+    let thoth_bin_name = platform::exe_name("thoth");
+    let path_step_label = if cfg!(windows) {
+        if add_to_path {
+            format!("Install {thoth_bin_name}, Start Menu & User PATH")
+        } else {
+            format!("Install {thoth_bin_name} & Start Menu shortcut")
+        }
+    } else if add_to_path {
+        format!("Install {thoth_bin_name} & add to shell PATH")
     } else {
-        "Install thoth.exe & Start Menu shortcut"
+        format!("Install {thoth_bin_name} binary")
     };
     let mut steps = vec![
         StepItem::pending(path_step_label),
@@ -755,13 +778,21 @@ fn run_custom_setup(
         effective_base.diarization_emb_model = rebased.diarization_emb_model;
     }
 
-    render_custom(&mut screen, &steps, "Checking PATH & Windows Apps...");
+    render_custom(&mut screen, &steps, "Checking PATH & installation...");
     ensure_installed_in_user_path(&chosen_tools_root, false)?;
 
-    render_custom(&mut screen, &steps, "Checking whisper-cli.exe...");
+    render_custom(
+        &mut screen,
+        &steps,
+        &format!("Checking {}...", platform::exe_name("whisper-cli")),
+    );
     let whisper_bin = ensure_whisper_binary(&effective_base.whisper_bin, gpu.is_some(), false)?;
 
-    render_custom(&mut screen, &steps, "Checking ffmpeg.exe...");
+    render_custom(
+        &mut screen,
+        &steps,
+        &format!("Checking {}...", platform::exe_name("ffmpeg")),
+    );
     let ffmpeg_bin = ensure_ffmpeg_binary(&effective_base.ffmpeg_bin, false)?;
     steps[0].state = StepState::Done;
 
@@ -1379,9 +1410,14 @@ mod tests {
 
         assert_eq!(
             cfg.whisper_bin,
-            custom_root.join("whisper").join("whisper-cli.exe")
+            custom_root
+                .join("whisper")
+                .join(platform::exe_name("whisper-cli"))
         );
-        assert_eq!(cfg.ffmpeg_bin, custom_root.join("bin").join("ffmpeg.exe"));
+        assert_eq!(
+            cfg.ffmpeg_bin,
+            custom_root.join("bin").join(platform::exe_name("ffmpeg"))
+        );
         assert_eq!(
             cfg.whisper_model,
             custom_root.join("models").join(DEFAULT_WHISPER_MODEL)

@@ -8,13 +8,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use indicatif::{ProgressBar, ProgressStyle};
 
+use crate::platform;
 use crate::transcribe::Segment;
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const NEAREST_TURN_MAX_GAP_MS: u64 = 1_500;
 
@@ -98,13 +93,13 @@ impl Diarizer for SherpaDiarizer {
         .arg("--min-duration-on=0.3")
         .arg("--min-duration-off=0.5")
         .arg(wav_path)
-        .current_dir(work_dir)
+        .current_dir(&work_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        platform::configure_shared_lib_env(&mut cmd, &work_dir);
+        platform::configure_background_cmd(&mut cmd);
 
         let mut child = cmd.spawn().with_context(|| {
             format!(

@@ -12,12 +12,12 @@
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-8957e5?style=flat-square&labelColor=242428" alt="license MIT" /></a>
     <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-2024-ce422b?style=flat-square&labelColor=242428" alt="rust 2024" /></a>
-    <a href="#quick-start"><img src="https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square&labelColor=242428" alt="platform Windows" /></a>
+    <a href="#quick-start"><img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-0078d4?style=flat-square&labelColor=242428" alt="platform Windows | Linux | macOS" /></a>
     <a href="#vault-layout"><img src="https://img.shields.io/badge/obsidian-local--first-3fb950?style=flat-square&labelColor=242428" alt="obsidian local-first" /></a>
   </p>
 
   <p>
-    Local-first Windows call recorder, GPU transcriber (<code>whisper.cpp</code> + Silero VAD),<br />
+    Local-first call recorder, GPU transcriber (<code>whisper.cpp</code> + Silero VAD + ONNX diarization),<br />
     and Obsidian knowledge synthesizer powered by <b>Ollama</b> or OpenAI-compatible APIs.
   </p>
 </div>
@@ -54,27 +54,54 @@
 
 ## Quick Start
 
-1. Download the latest `thoth-*-windows-x86_64.zip` from [GitHub Releases](https://github.com/diasgarcia/thoth/releases/latest) and extract it.
-2. **Double-click `thoth.exe`** and pick **Express install** (auto-detects your GPU and installs everything) or **Custom install** (vault, Ollama / DeepSeek / OpenAI API, models, language).
-   - Installs `thoth.exe` into `%LOCALAPPDATA%\thoth\bin`, registers User `PATH` and Windows Installed Apps, and downloads `whisper-cli.exe`, `ffmpeg.exe`, Whisper + Silero VAD, and portable `ollama.exe`.
-   - You can safely delete the downloaded `.zip` and extraction folder afterward.
-3. Double-click `thoth.exe` anytime (or run `thoth ui`) to open the Control Center, or use the CLI directly:
+### Windows (x86_64)
 
-```powershell
-thoth start [name]   # Record mic + system audio in the background
-thoth stop           # Stop recording and enqueue it
-thoth process        # Transcribe on GPU and generate Obsidian notes
+1. Download `thoth-*-windows-x86_64.zip` from [GitHub Releases](https://github.com/diasgarcia/thoth/releases/latest) and extract it.
+2. **Double-click `thoth.exe`** and pick **Express install** (auto-detects your GPU and installs everything) or **Custom install** (vault, Ollama / DeepSeek / OpenAI API, models, language).
+   - Installs `thoth.exe` into `%LOCALAPPDATA%\thoth\bin`, registers User `PATH`, Start Menu shortcut, and Windows Installed Apps, and downloads `whisper-cli.exe`, `ffmpeg.exe`, Whisper + Silero VAD, ONNX diarization, and portable `ollama.exe`.
+   - You can safely delete the downloaded `.zip` and extraction folder afterward.
+3. Double-click `thoth.exe` anytime (or run `thoth ui`) to open the Control Center.
+
+### Linux (x86_64)
+
+Requires PipeWire (`pipewire-pulse` / `pw-record`) or PulseAudio (`parec` from `pulseaudio-utils`).
+
+```bash
+tar -xzf thoth-*-linux-x86_64.tar.gz
+chmod +x ./thoth
+./thoth config    # Express or Custom setup (installs binary & adds shell PATH)
+thoth ui          # Open interactive Control Center
 ```
 
-> Set `THOTH_HOME` before setup to store downloaded tools and models on another drive (default: `%LOCALAPPDATA%\thoth`).
+### macOS (Apple Silicon — Experimental)
+
+> **Experimental:** The `macos-aarch64` build has not yet been tested on physical Mac hardware (requires macOS 14.2+ for CoreAudio Process Taps). If you test it, please report your experience in [#26](https://github.com/diasgarcia/thoth/issues/26)!
+
+```bash
+tar -xzf thoth-*-macos-aarch64.tar.gz
+xattr -d com.apple.quarantine ./thoth   # Binary is currently unsigned
+./thoth config                          # Express or Custom setup
+thoth ui
+```
+
+> On all platforms, you can set `THOTH_HOME` before setup to store downloaded tools and models in a custom directory.
+
+### CLI Usage
+
+```bash
+thoth start [name]   # Record mic + system audio in the background
+thoth stop           # Stop recording and enqueue it
+thoth process        # Transcribe, diarize remote speakers & generate Obsidian notes
+```
 
 ## What It Does
 
-- **Dual-track WASAPI capture:** records mic + system loopback simultaneously, resampled to 16 kHz mono (`rubato`) and clock-aligned across silence.
-- **GPU transcription + VAD:** runs `whisper-cli` (CUDA or CPU) with Silero VAD for clean speaker timelines.
+- **Dual-track native capture:** records microphone + system loopback simultaneously (WASAPI on Windows, PipeWire/PulseAudio on Linux, AVAudioEngine + CoreAudio Process Taps on macOS 14.2+), resampled to 16 kHz mono (`rubato`).
+- **GPU transcription + VAD:** runs `whisper-cli` (CUDA / Metal / CPU) with Silero VAD for clean speaker timelines.
+- **Local ONNX speaker diarization:** separates remote call participants (`Speaker 1`, `Speaker 2`, …) offline via `sherpa-onnx` (PyAnnote 3.0 + WeSpeaker ResNet34-LM) with zero Python dependencies.
 - **Obsidian-native notes:** generates YAML frontmatter, `Key Points`, `Decisions`, `Action Items`, reusable tags (`.thoth-index.toml`), and validated `[[wikilinks]]`.
 - **Local or cloud LLMs:** auto-manages local `ollama serve` (offline) or connects to DeepSeek, OpenAI, Groq, OpenRouter, or any OpenAI-compatible API.
-- **Optional audio archiving:** compress finished tracks to `.ogg` (Opus 48 kbps) inside a gitignored `.audio/` folder or delete raw audio.
+- **Reprocess existing notes:** re-summarize with a different LLM or re-transcribe archived `.ogg` audio across one, several, or all notes (`thoth reprocess`).
 
 ## Commands
 
@@ -84,6 +111,7 @@ thoth start [name]            Start background dual-track recording
 thoth status                  Show active recording and pending queue
 thoth stop                    Stop active recording and enqueue it
 thoth process [--last [N]]    Transcribe and summarize pending recordings
+thoth reprocess [--full]      Re-summarize or re-transcribe existing vault notes
 thoth config                  Run setup wizard (Express or Custom)
 thoth update [--check]        Check GitHub Releases and update thoth in place
 thoth uninstall               Interactive uninstaller (keeps notes safe by default)
@@ -98,13 +126,13 @@ thoth uninstall               Interactive uninstaller (keeps notes safe by defau
 ├── .queue/                                   # pending recordings
 ├── .thoth-index.toml                         # tag vocabulary + note index
 └── YYYY/MM/DD/rec-YYYYMMDD_HHMMSS-<slug>/
-    ├── raw.md                                # chronological [Speaker] / [Call] transcript
+    ├── raw.md                                # chronological [Speaker] / [Speaker 1] transcript
     └── YYYY-MM-DD - <Title>.md               # Obsidian summary with frontmatter & [[wikilinks]]
 ```
 
 ## Development
 
-```powershell
+```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --locked

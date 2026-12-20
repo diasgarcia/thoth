@@ -10,12 +10,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
 
 use crate::llm::{Summarizer, SummaryOutput, SummaryRequest, build_prompt, parse_summary_json};
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use crate::platform;
 
 pub struct OllamaClient {
     base_url: String,
@@ -29,17 +24,8 @@ impl Drop for OllamaClient {
         if let Ok(mut guard) = self.spawned_child.lock()
             && let Some(mut child) = guard.take()
         {
-            #[cfg(windows)]
-            {
-                // Kill the whole process tree so Ollama's GPU runner subprocesses exit too.
-                let _ = Command::new("taskkill")
-                    .args(["/F", "/T", "/PID", &child.id().to_string()])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .status();
-            }
+            // Kill the whole process tree so Ollama's GPU runner subprocesses exit too.
+            platform::kill_process_tree(child.id());
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -152,8 +138,7 @@ impl OllamaClient {
             .stderr(Stdio::null());
         apply_portable_models_env(&mut cmd, &self.ollama_bin);
 
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        platform::configure_background_cmd(&mut cmd);
 
         let child = cmd.spawn().with_context(|| {
             format!(

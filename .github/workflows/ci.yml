@@ -10,8 +10,18 @@ env:
 
 jobs:
   check:
-    name: Format, Clippy & Test (Windows)
-    runs-on: windows-latest
+    name: Format, Clippy & Test (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: Windows
+          - os: ubuntu-latest
+            label: Linux
+          - os: macos-latest
+            label: macOS
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

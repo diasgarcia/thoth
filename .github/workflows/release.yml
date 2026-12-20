@@ -12,9 +12,25 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-windows:
-    name: Build & Publish Windows Release
-    runs-on: windows-latest
+  build:
+    name: Build (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: Windows x86_64
+            target_slug: windows-x86_64
+            ext: zip
+          - os: ubuntu-latest
+            label: Linux x86_64
+            target_slug: linux-x86_64
+            ext: tar.gz
+          - os: macos-latest
+            label: macOS Apple Silicon (aarch64)
+            target_slug: macos-aarch64
+            ext: tar.gz
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -31,26 +47,95 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
-      - name: Package release archive and checksum
+      - name: Package Windows archive
+        if: matrix.ext == 'zip'
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
-          $stage = "dist/thoth-$tag-windows-x86_64"
+          $name = "thoth-$tag-${{ matrix.target_slug }}"
+          $stage = "dist/$name"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/release/thoth.exe" "$stage/thoth.exe"
           Copy-Item "README.md" "$stage/README.md"
           Copy-Item "LICENSE" "$stage/LICENSE"
 
-          $zip = "dist/thoth-$tag-windows-x86_64.zip"
-          Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
+          $archive = "dist/$name.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $archive -Force
 
-          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  thoth-$tag-windows-x86_64.zip" | Out-File -FilePath "dist/SHA256SUMS.txt" -Encoding ascii
+          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name.zip" | Out-File -FilePath "dist/$name.sha256" -Encoding ascii
+
+      - name: Package Unix archive
+        if: matrix.ext == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ github.ref_name }}"
+          NAME="thoth-${TAG}-${{ matrix.target_slug }}"
+          STAGE="dist/${NAME}"
+          mkdir -p "${STAGE}"
+          cp target/release/thoth "${STAGE}/thoth"
+          chmod +x "${STAGE}/thoth"
+          cp README.md "${STAGE}/README.md"
+          cp LICENSE "${STAGE}/LICENSE"
+
+          tar -czf "dist/${NAME}.tar.gz" -C "${STAGE}" thoth README.md LICENSE
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            HASH=$(sha256sum "dist/${NAME}.tar.gz" | awk '{print $1}')
+          else
+            HASH=$(shasum -a 256 "dist/${NAME}.tar.gz" | awk '{print $1}')
+          fi
+          echo "${HASH}  ${NAME}.tar.gz" > "dist/${NAME}.sha256"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target_slug }}
+          path: |
+            dist/thoth-${{ github.ref_name }}-${{ matrix.target_slug }}.${{ matrix.ext }}
+            dist/thoth-${{ github.ref_name }}-${{ matrix.target_slug }}.sha256
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Combine SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat dist/*.sha256 | sort -k2 > dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          body: |
+            ### Downloads
+
+            | Platform | Archive | Status |
+            | --- | --- | --- |
+            | **Windows (x86_64)** | `thoth-${{ github.ref_name }}-windows-x86_64.zip` | Stable |
+            | **Linux (x86_64)** | `thoth-${{ github.ref_name }}-linux-x86_64.tar.gz` | New (PipeWire / PulseAudio) |
+            | **macOS (Apple Silicon)** | `thoth-${{ github.ref_name }}-macos-aarch64.tar.gz` | **Experimental / Untested on real hardware** |
+
+            > **macOS note:** The `macos-aarch64` build compiles and passes tests on GitHub Actions, but has **not yet been tested on a physical Mac** (and is unsigned).
+            > After extracting, clear the Gatekeeper quarantine flag with:
+            > ```bash
+            > xattr -d com.apple.quarantine ./thoth
+            > ```
+            > If you try it on macOS 14.2+ (Apple Silicon), please share your feedback in [#26](https://github.com/diasgarcia/thoth/issues/26)!
           files: |
             dist/thoth-${{ github.ref_name }}-windows-x86_64.zip
+            dist/thoth-${{ github.ref_name }}-linux-x86_64.tar.gz
+            dist/thoth-${{ github.ref_name }}-macos-aarch64.tar.gz
             dist/SHA256SUMS.txt

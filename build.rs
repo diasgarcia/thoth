@@ -12,4 +12,18 @@ fn main() {
             }
         }
     }
+
+    #[cfg(target_os = "macos")]
+    {
+        println!("cargo:rerun-if-changed=src/audio/macos_tap.m");
+        cc::Build::new()
+            .file("src/audio/macos_tap.m")
+            .flag("-fobjc-arc")
+            .flag("-Wno-deprecated-declarations")
+            .compile("thoth_macos_tap");
+        println!("cargo:rustc-link-lib=framework=CoreAudio");
+        println!("cargo:rustc-link-lib=framework=AVFoundation");
+        println!("cargo:rustc-link-lib=framework=AudioToolbox");
+        println!("cargo:rustc-link-lib=framework=Foundation");
+    }
 }
