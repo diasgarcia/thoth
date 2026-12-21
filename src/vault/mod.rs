@@ -102,6 +102,31 @@ pub fn build_output_dir(vault_dir: &Path, started_at: DateTime<Local>, slug: &st
     vault_dir.join(year).join(month).join(day).join(folder)
 }
 
+pub fn build_unique_output_dir(
+    vault_dir: &Path,
+    started_at: DateTime<Local>,
+    slug: &str,
+) -> PathBuf {
+    let base = build_output_dir(vault_dir, started_at, slug);
+    if !base.exists() {
+        return base;
+    }
+
+    let parent = base.parent().unwrap_or(vault_dir);
+    let base_name = base
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| build_session_id(started_at, Some(slug)));
+
+    for suffix in 2u32.. {
+        let candidate = parent.join(format!("{base_name}-{suffix}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    base
+}
+
 pub fn build_audio_archive_dir(
     vault_dir: &Path,
     started_at: DateTime<Local>,
@@ -117,6 +142,17 @@ pub fn build_audio_archive_dir(
         .join(month)
         .join(day)
         .join(folder)
+}
+
+pub fn build_audio_archive_dir_for_output(vault_dir: &Path, output_dir: &Path) -> PathBuf {
+    if let Ok(rel) = output_dir.strip_prefix(vault_dir) {
+        return vault_dir.join(AUDIO_ARCHIVE_DIR_NAME).join(rel);
+    }
+    let fallback = output_dir
+        .file_name()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("session"));
+    vault_dir.join(AUDIO_ARCHIVE_DIR_NAME).join(fallback)
 }
 
 pub fn active_file_path(vault_dir: &Path) -> PathBuf {
@@ -269,5 +305,43 @@ mod tests {
         assert!(content.contains(".queue/"));
         assert!(content.contains(".thoth-index.toml"));
         assert!(content.contains("custom.tmp"));
+    }
+
+    #[test]
+    fn builds_unique_output_dir_with_numeric_suffix_on_collision() {
+        let dir = tempdir().expect("tempdir");
+        let dt = Local.with_ymd_and_hms(2026, 12, 20, 14, 0, 0).unwrap();
+        let first = build_unique_output_dir(dir.path(), dt, "voice-note");
+        fs::create_dir_all(&first).expect("mkdir first");
+        let second = build_unique_output_dir(dir.path(), dt, "voice-note");
+        fs::create_dir_all(&second).expect("mkdir second");
+
+        let third = build_unique_output_dir(dir.path(), dt, "voice-note");
+
+        assert!(first.ends_with("rec-20261220_140000-voice-note"));
+        assert!(second.ends_with("rec-20261220_140000-voice-note-2"));
+        assert!(third.ends_with("rec-20261220_140000-voice-note-3"));
+    }
+
+    #[test]
+    fn maps_output_dir_to_matching_audio_archive_dir() {
+        let vault = Path::new("vault");
+        let output = vault
+            .join("2026")
+            .join("12")
+            .join("20")
+            .join("rec-20261220_140000-voice-note-2");
+
+        let archive = build_audio_archive_dir_for_output(vault, &output);
+
+        assert_eq!(
+            archive,
+            vault
+                .join(AUDIO_ARCHIVE_DIR_NAME)
+                .join("2026")
+                .join("12")
+                .join("20")
+                .join("rec-20261220_140000-voice-note-2")
+        );
     }
 }

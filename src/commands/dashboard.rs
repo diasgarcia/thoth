@@ -5,6 +5,7 @@ use anyhow::Result;
 use chrono::Local;
 
 use crate::audio::{MIC_WAV_NAME, SYSTEM_WAV_NAME};
+use crate::commands::import;
 use crate::commands::process::{
     AudioDisposition, ProcessedSession, build_transcriber, finalize_session_audio,
     process_single_session,
@@ -32,6 +33,7 @@ enum MainMenuAction {
     Update,
     RecordOrMonitor,
     ProcessQueue,
+    ImportAudio,
     Reprocess,
     Status,
     Config,
@@ -121,6 +123,7 @@ pub fn run_dashboard(initial_cfg: Config, own_console: bool) -> Result<Dashboard
                 }
             }
             MainMenuAction::ProcessQueue => handle_process_queue(&cfg, &mut screen),
+            MainMenuAction::ImportAudio => import::run_import_interactive(&cfg, &mut screen),
             MainMenuAction::Reprocess => reprocess::run_reprocess_interactive(&cfg, &mut screen),
             MainMenuAction::Status => handle_status_screen(&cfg, &mut screen),
             MainMenuAction::Config => handle_config_screen(&mut cfg, &mut screen),
@@ -186,6 +189,9 @@ fn main_menu_entries(
     };
     labels.push(process_label);
     actions.push(MainMenuAction::ProcessQueue);
+
+    labels.push("Import external audio file".to_string());
+    actions.push(MainMenuAction::ImportAudio);
 
     labels.push("Reprocess existing notes (LLM / full audio)".to_string());
     actions.push(MainMenuAction::Reprocess);
@@ -311,6 +317,27 @@ fn build_main_menu_preview(
             }
             lines
         }
+        MainMenuAction::ImportAudio => vec![
+            PanelLine::gold("Import external audio file"),
+            PanelLine::empty(),
+            PanelLine::normal("Formats : .m4a, .mp3, .ogg, .wav, .mp4, ..."),
+            PanelLine::normal(format!(
+                "Whisper : {}",
+                file_name_or_full(&cfg.whisper_model)
+            )),
+            PanelLine::normal(format!(
+                "Diarize : {}",
+                if cfg.diarization_enabled {
+                    "Enabled (meeting mode)"
+                } else {
+                    "Disabled"
+                }
+            )),
+            PanelLine::normal(format!("LLM     : {}", cfg.llm_model)),
+            PanelLine::empty(),
+            PanelLine::dim("Import phone voice notes or recorded meetings."),
+            PanelLine::dim("Original file is never moved or deleted."),
+        ],
         MainMenuAction::Reprocess => {
             let existing = reprocess::list_existing_sessions(&cfg.vault_dir).unwrap_or_default();
             let audio_count = existing.iter().filter(|s| s.has_audio()).count();

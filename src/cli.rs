@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
     version,
     about = "Record calls locally, transcribe with Whisper, and synthesize Obsidian Markdown via Ollama",
     long_about = None,
-    after_help = "Examples:\n  thoth ui                     Open the interactive Control Center (record, process, status, config)\n  thoth start                  Start a background recording (mic + system audio)\n  thoth start api-alignment    Start a named recording\n  thoth status                 Show active recording and pending queue\n  thoth stop                   Stop the active recording cleanly\n  thoth process                Transcribe and summarize all pending recordings\n  thoth process --last         Process only the most recent recording\n  thoth process --last 2       Process the 2 most recent recordings\n  thoth reprocess              Re-summarize existing notes (or --full to re-run Whisper & Diarize)\n  thoth config                 Re-run interactive setup (vault, models, language)\n  thoth update                 Check GitHub Releases and update thoth in place\n  thoth uninstall              Interactive uninstaller (tools, config, PATH, and optional vault)"
+    after_help = "Examples:\n  thoth ui                     Open the interactive Control Center (record, process, status, config)\n  thoth start                  Start a background recording (mic + system audio)\n  thoth start api-alignment    Start a named recording\n  thoth status                 Show active recording and pending queue\n  thoth stop                   Stop the active recording cleanly\n  thoth process                Transcribe and summarize all pending recordings\n  thoth process --last         Process only the most recent recording\n  thoth process --last 2       Process the 2 most recent recordings\n  thoth import call.m4a        Import an external audio file (.m4a, .mp3, .ogg, .wav, ...)\n  thoth import memo.m4a --solo Import a solo voice note (attributed to your speaker name)\n  thoth reprocess              Re-summarize existing notes (or --full to re-run Whisper & Diarize)\n  thoth config                 Re-run interactive setup (vault, models, language)\n  thoth update                 Check GitHub Releases and update thoth in place\n  thoth uninstall              Interactive uninstaller (tools, config, PATH, and optional vault)"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -58,6 +58,24 @@ pub enum Command {
         /// Skip interactive audio prompt and delete raw audio after processing
         #[arg(long, conflicts_with = "keep_audio")]
         delete_audio: bool,
+    },
+
+    /// Import an external audio file (.m4a, .mp3, .ogg, .wav, etc.) into the normal pipeline
+    Import {
+        /// Path to the local audio (or video) file to transcribe and summarize
+        path: PathBuf,
+
+        /// Optional short name for this note (if omitted, the LLM generates a title)
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Treat as a solo voice note (attributes speech to your speaker name and skips diarization)
+        #[arg(long)]
+        solo: bool,
+
+        /// Archive a compressed .ogg copy in <vault>/.audio/ for future `thoth reprocess --full`
+        #[arg(long)]
+        keep_audio: bool,
     },
 
     /// Re-summarize existing vault notes or reprocess from archived .ogg audio
@@ -193,6 +211,40 @@ mod tests {
                 full: false,
                 all: false,
                 last: Some(2),
+            })
+        );
+    }
+
+    #[test]
+    fn parses_import_subcommand_with_defaults_and_flags() {
+        let basic = Cli::try_parse_from(["thoth", "import", "meeting.m4a"]).expect("should parse");
+        let full = Cli::try_parse_from([
+            "thoth",
+            "import",
+            "voice.mp3",
+            "--name",
+            "voice-memo",
+            "--solo",
+            "--keep-audio",
+        ])
+        .expect("should parse");
+
+        assert_eq!(
+            basic.command,
+            Some(Command::Import {
+                path: PathBuf::from("meeting.m4a"),
+                name: None,
+                solo: false,
+                keep_audio: false,
+            })
+        );
+        assert_eq!(
+            full.command,
+            Some(Command::Import {
+                path: PathBuf::from("voice.mp3"),
+                name: Some("voice-memo".to_string()),
+                solo: true,
+                keep_audio: true,
             })
         );
     }
