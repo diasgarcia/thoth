@@ -16,6 +16,12 @@ unsafe extern "C" {
     fn setsid() -> i32;
 }
 
+pub struct Utf8ConsoleGuard;
+
+pub fn enable_utf8_console() -> Utf8ConsoleGuard {
+    Utf8ConsoleGuard
+}
+
 pub fn is_own_console_window() -> bool {
     false
 }

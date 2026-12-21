@@ -5,9 +5,11 @@ use thoth::cli::Cli;
 use thoth::commands;
 use thoth::commands::uninstall::schedule_deferred_removals;
 use thoth::commands::update::cleanup_stale_old_binary;
+use thoth::platform;
 use thoth::setup::{is_own_console_window, wait_for_enter_to_close};
 
 fn main() -> ExitCode {
+    let _utf8_console = platform::enable_utf8_console();
     cleanup_stale_old_binary();
     let own_console = is_own_console_window();
     let cli = Cli::parse();

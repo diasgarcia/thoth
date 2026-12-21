@@ -5,9 +5,49 @@ use std::process::{Command, Stdio};
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const DETACHED_FLAGS: u32 = 0x0000_0200 | 0x0000_0008 | CREATE_NO_WINDOW;
 
+const CP_UTF8: u32 = 65_001;
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetConsoleProcessList(lpdw_process_list: *mut u32, dw_process_count: u32) -> u32;
+    fn GetConsoleCP() -> u32;
+    fn GetConsoleOutputCP() -> u32;
+    fn SetConsoleCP(w_code_page_id: u32) -> i32;
+    fn SetConsoleOutputCP(w_code_page_id: u32) -> i32;
+}
+
+pub struct Utf8ConsoleGuard {
+    prev_in: u32,
+    prev_out: u32,
+}
+
+impl Drop for Utf8ConsoleGuard {
+    fn drop(&mut self) {
+        // SAFETY: Restoring previously queried console code pages on exit.
+        unsafe {
+            if self.prev_in != 0 && self.prev_in != CP_UTF8 {
+                let _ = SetConsoleCP(self.prev_in);
+            }
+            if self.prev_out != 0 && self.prev_out != CP_UTF8 {
+                let _ = SetConsoleOutputCP(self.prev_out);
+            }
+        }
+    }
+}
+
+pub fn enable_utf8_console() -> Utf8ConsoleGuard {
+    // SAFETY: Standard Win32 kernel32 console code page getters/setters.
+    unsafe {
+        let prev_in = GetConsoleCP();
+        let prev_out = GetConsoleOutputCP();
+        if prev_in != 0 && prev_in != CP_UTF8 {
+            let _ = SetConsoleCP(CP_UTF8);
+        }
+        if prev_out != 0 && prev_out != CP_UTF8 {
+            let _ = SetConsoleOutputCP(CP_UTF8);
+        }
+        Utf8ConsoleGuard { prev_in, prev_out }
+    }
 }
 
 pub fn is_own_console_window() -> bool {
