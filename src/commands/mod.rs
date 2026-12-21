@@ -1,4 +1,5 @@
 pub mod dashboard;
+pub mod import;
 pub mod process;
 pub mod record;
 pub mod reprocess;
@@ -81,6 +82,16 @@ pub fn run(cli: Cli, own_console: bool) -> Result<RunOutcome> {
             process::run_process(&cfg, last, keep_audio, delete_audio)?;
             Ok(RunOutcome::default())
         }
+        Some(Command::Import {
+            path,
+            name,
+            solo,
+            keep_audio,
+        }) => {
+            let cfg = Config::load_or_run_wizard()?;
+            import::run_import_cli(&cfg, &path, name, solo, keep_audio)?;
+            Ok(RunOutcome::default())
+        }
         Some(Command::Reprocess { full, all, last }) => {
             let cfg = Config::load_or_run_wizard()?;
             reprocess::run_reprocess_cli(&cfg, full, all, last)?;
@@ -149,6 +160,8 @@ fn quick_start_panel(heading: &str, config_path: &Path) -> Vec<PanelLine> {
         PanelLine::normal("  thoth status        Active rec & queue"),
         PanelLine::normal("  thoth stop          Stop & enqueue"),
         PanelLine::normal("  thoth process       Transcribe + Obsidian"),
+        PanelLine::normal("  thoth import <file> Import external audio"),
+        PanelLine::normal("  thoth reprocess     Re-summarize / re-transcribe"),
         PanelLine::normal("  thoth uninstall     Remove thoth"),
     ]
 }

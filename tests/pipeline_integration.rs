@@ -5,13 +5,18 @@ use anyhow::Result;
 use chrono::{Local, TimeZone};
 use tempfile::tempdir;
 
+use thoth::commands::import::{ImportMode, ImportWavParams, process_imported_wav};
 use thoth::commands::process::{process_single_session, process_single_session_with_diarizer};
+use thoth::commands::reprocess::list_existing_sessions;
 use thoth::config::Config;
 use thoth::llm::{Summarizer, SummaryOutput, SummaryRequest};
 use thoth::transcribe::diarize::{DiarizationTurn, Diarizer};
 use thoth::transcribe::{Segment, Transcriber};
 use thoth::vault::index::{TagEntry, VaultIndex};
-use thoth::vault::{QueuedSession, SessionMeta, SessionStatus, ensure_vault_layout};
+use thoth::vault::{
+    QueuedSession, SessionMeta, SessionStatus, build_audio_archive_dir_for_output,
+    ensure_vault_layout,
+};
 
 struct FakeTranscriber;
 
@@ -248,4 +253,126 @@ fn diarizes_remote_call_speakers_while_keeping_mic_speaker_name() {
     assert!(raw.contains("[00:01] **Speaker 1**: Hi, I'm Bob. Let's review the release."));
     assert!(raw.contains("[00:04] **Speaker 2**: Thanks Bob, I'll handle the QA pass."));
     assert!(raw.contains("[00:08] **Rafael**: Sounds great, shipping Friday."));
+}
+
+struct SingleTrackFakeTranscriber;
+
+impl Transcriber for SingleTrackFakeTranscriber {
+    fn transcribe(&self, _wav_path: &Path, speaker: &str) -> Result<Vec<Segment>> {
+        Ok(vec![
+            Segment {
+                start_ms: 1_000,
+                end_ms: 4_000,
+                speaker: speaker.to_string(),
+                text: "Let's check the Q1 roadmap in person.".to_string(),
+            },
+            Segment {
+                start_ms: 4_500,
+                end_ms: 8_000,
+                speaker: speaker.to_string(),
+                text: "Sure, we should follow up on Database Decision.".to_string(),
+            },
+        ])
+    }
+}
+
+#[test]
+fn imports_external_audio_with_diarization_wikilinks_and_reprocess_compatibility() {
+    let temp = tempdir().expect("tempdir");
+    let vault_dir = temp.path().join("vault");
+    ensure_vault_layout(&vault_dir).expect("vault layout");
+
+    let mut cfg = Config::defaults();
+    cfg.vault_dir = vault_dir.clone();
+    cfg.speaker_name = "Rafael".to_string();
+    cfg.diarization_enabled = true;
+
+    let seed_dt = Local.with_ymd_and_hms(2026, 12, 18, 10, 0, 0).unwrap();
+    let seed_queue = vault_dir.join(".queue").join("rec-20261218_100000");
+    fs::create_dir_all(&seed_queue).expect("mkdir seed");
+    let seed_session = QueuedSession {
+        dir: seed_queue,
+        meta: SessionMeta {
+            id: "rec-20261218_100000".to_string(),
+            started_at: seed_dt,
+            ended_at: Some(Local.with_ymd_and_hms(2026, 12, 18, 10, 10, 0).unwrap()),
+            name: None,
+            status: SessionStatus::Pending,
+        },
+    };
+    let seed_llm = FakeSummarizer {
+        output: SummaryOutput {
+            title: "Database Decision".to_string(),
+            overview: "Adopted Postgres.".to_string(),
+            key_points: vec![],
+            decisions: vec![],
+            action_items: vec![],
+            tags: vec!["architecture".to_string()],
+            new_tags: vec![],
+            related: vec![],
+        },
+    };
+    let mut index = VaultIndex::load_or_rebuild(&vault_dir).expect("load index");
+    process_single_session(&cfg, &seed_session, &FakeTranscriber, &seed_llm, &mut index)
+        .expect("process seed");
+    index.save(&vault_dir).expect("save seed index");
+
+    let imported_wav = temp.path().join("system.wav");
+    fs::write(&imported_wav, vec![0u8; 4_096]).expect("write wav");
+    let import_dt = Local.with_ymd_and_hms(2026, 12, 20, 16, 0, 0).unwrap();
+    let import_llm = FakeSummarizer {
+        output: SummaryOutput {
+            title: "In-Person Roadmap Sync".to_string(),
+            overview: "Discussed Q1 roadmap and database migration.".to_string(),
+            key_points: vec!["Aligned on Q1 milestones".to_string()],
+            decisions: vec![],
+            action_items: vec![],
+            tags: vec!["roadmap".to_string()],
+            new_tags: vec![],
+            related: vec![
+                "2026-12-18 - Database Decision".to_string(),
+                "2026-12-18 - Missing Note".to_string(),
+            ],
+        },
+    };
+
+    let mut reloaded = VaultIndex::load_or_rebuild(&vault_dir).expect("reload index");
+    let imported = process_imported_wav(
+        &cfg,
+        &ImportWavParams {
+            wav_path: &imported_wav,
+            started_at: import_dt,
+            duration_secs: 125,
+            name: None,
+            mode: ImportMode::MultiSpeaker,
+        },
+        &SingleTrackFakeTranscriber,
+        Some(&FakeDiarizer),
+        &import_llm,
+        &mut reloaded,
+    )
+    .expect("import multi-speaker");
+    reloaded.save(&vault_dir).expect("save imported index");
+    let archive_dir = build_audio_archive_dir_for_output(&vault_dir, &imported.output_dir);
+    fs::create_dir_all(&archive_dir).expect("mkdir archive");
+    fs::write(
+        archive_dir.join(ImportMode::MultiSpeaker.ogg_name()),
+        b"ogg",
+    )
+    .expect("write ogg");
+    let discovered = list_existing_sessions(&vault_dir).expect("list existing sessions");
+    let raw = fs::read_to_string(&imported.raw_path).expect("read raw");
+    let summary = fs::read_to_string(&imported.summary_path).expect("read summary");
+
+    assert!(raw.contains("[00:01] **Speaker 1**: Let's check the Q1 roadmap in person."));
+    assert!(raw.contains("[00:04] **Speaker 2**: Sure, we should follow up on Database Decision."));
+    assert!(summary.contains("duration: \"02:05\""));
+    assert!(summary.contains("[[2026-12-18 - Database Decision]]"));
+    assert!(!summary.contains("Missing Note"));
+    assert_eq!(reloaded.notes.len(), 2);
+    assert!(
+        discovered
+            .iter()
+            .any(|s| s.session_dir == imported.output_dir && s.has_audio())
+    );
 }

@@ -3,24 +3,25 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, Local};
 use dialoguer::{Confirm, Select};
 use indicatif::{ProgressBar, ProgressStyle};
 
-use crate::audio::{MIC_WAV_NAME, SYSTEM_WAV_NAME, compress_wav_to_ogg};
+use crate::audio::{MIC_WAV_NAME, MIN_NONEMPTY_WAV_BYTES, SYSTEM_WAV_NAME, compress_wav_to_ogg};
 use crate::config::Config;
 use crate::llm::{Summarizer, SummaryRequest};
 use crate::transcribe::diarize::{Diarizer, SherpaDiarizer, assign_speakers_to_segments};
 use crate::transcribe::whisper::WhisperCliTranscriber;
 use crate::transcribe::{
-    Transcriber, merge_segments, render_plain_transcript, render_raw_markdown,
+    Segment, Transcriber, merge_segments, render_plain_transcript, render_raw_markdown,
 };
 use crate::vault::index::{NoteEntry, VaultIndex, normalize_tag};
 use crate::vault::markdown::{
     render_summary_markdown, slugify, summary_note_stem, validate_related_links,
 };
 use crate::vault::{
-    QueuedSession, build_audio_archive_dir, build_output_dir, ensure_vault_layout,
-    list_pending_sessions, select_sessions,
+    QueuedSession, build_audio_archive_dir, build_audio_archive_dir_for_output,
+    build_unique_output_dir, ensure_vault_layout, list_pending_sessions, select_sessions,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,7 +191,47 @@ pub fn process_single_session_with_diarizer(
     };
 
     let merged = merge_segments(mic_segments, sys_segments);
-    let plain_transcript = render_plain_transcript(&merged);
+    let duration_secs = session
+        .meta
+        .ended_at
+        .map(|end| (end - session.meta.started_at).num_seconds().max(0) as u64)
+        .unwrap_or(0);
+
+    synthesize_and_write_session(
+        cfg,
+        &SessionOutputInput {
+            started_at: session.meta.started_at,
+            duration_secs,
+            user_title_hint: session.meta.name.as_deref(),
+            fallback_session_id: &session.meta.id,
+            segments: &merged,
+            whisper_elapsed,
+            diarization_elapsed,
+            total_start,
+        },
+        summarizer,
+        index,
+    )
+}
+
+pub struct SessionOutputInput<'a> {
+    pub started_at: DateTime<Local>,
+    pub duration_secs: u64,
+    pub user_title_hint: Option<&'a str>,
+    pub fallback_session_id: &'a str,
+    pub segments: &'a [Segment],
+    pub whisper_elapsed: Duration,
+    pub diarization_elapsed: Duration,
+    pub total_start: Instant,
+}
+
+pub fn synthesize_and_write_session(
+    cfg: &Config,
+    input: &SessionOutputInput<'_>,
+    summarizer: &dyn Summarizer,
+    index: &mut VaultIndex,
+) -> Result<ProcessedSession> {
+    let plain_transcript = render_plain_transcript(input.segments);
 
     let recent = index.recent_notes(50);
     let known_files = index.known_note_files();
@@ -202,7 +243,7 @@ pub fn process_single_session_with_diarizer(
         } else {
             &plain_transcript
         },
-        user_title_hint: session.meta.name.as_deref(),
+        user_title_hint: input.user_title_hint,
         summary_language: &cfg.summary_language,
         existing_tags: &index.tags,
         recent_notes: &recent,
@@ -210,38 +251,31 @@ pub fn process_single_session_with_diarizer(
     let summary = summarizer.summarize(&req)?;
     let llm_elapsed = llm_start.elapsed();
 
-    let slug_source = session
-        .meta
-        .name
-        .as_deref()
+    let slug_source = input
+        .user_title_hint
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&summary.title);
     let slug = slugify(slug_source);
 
-    let output_dir = build_output_dir(&cfg.vault_dir, session.meta.started_at, &slug);
+    let output_dir = build_unique_output_dir(&cfg.vault_dir, input.started_at, &slug);
     fs::create_dir_all(&output_dir)
         .with_context(|| format!("failed to create output dir {}", output_dir.display()))?;
 
     let final_session_id = output_dir
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| session.meta.id.clone());
+        .unwrap_or_else(|| input.fallback_session_id.to_string());
 
-    let raw_md = render_raw_markdown(session.meta.started_at, &final_session_id, &merged);
+    let raw_md = render_raw_markdown(input.started_at, &final_session_id, input.segments);
     let raw_path = output_dir.join("raw.md");
     fs::write(&raw_path, raw_md)?;
 
     let valid_related = validate_related_links(&summary.related, &known_files);
-    let duration_secs = session
-        .meta
-        .ended_at
-        .map(|end| (end - session.meta.started_at).num_seconds().max(0) as u64)
-        .unwrap_or(0);
 
-    let note_stem = summary_note_stem(session.meta.started_at, &summary.title);
+    let note_stem = summary_note_stem(input.started_at, &summary.title);
     let summary_md = render_summary_markdown(
-        session.meta.started_at,
-        duration_secs,
+        input.started_at,
+        input.duration_secs,
         &summary,
         &valid_related,
     );
@@ -259,7 +293,7 @@ pub fn process_single_session_with_diarizer(
         NoteEntry {
             title: summary.title.clone(),
             file: note_stem,
-            date: session.meta.started_at.format("%Y-%m-%d").to_string(),
+            date: input.started_at.format("%Y-%m-%d").to_string(),
             tags: clean_tags,
         },
         &summary.new_tags,
@@ -272,10 +306,10 @@ pub fn process_single_session_with_diarizer(
         title: summary.title,
         slug,
         timings: ProcessingTimings {
-            whisper: whisper_elapsed,
-            diarization: diarization_elapsed,
+            whisper: input.whisper_elapsed,
+            diarization: input.diarization_elapsed,
             llm: llm_elapsed,
-            total: total_start.elapsed(),
+            total: input.total_start.elapsed(),
         },
     })
 }
@@ -374,8 +408,47 @@ fn archive_session_audio(
     Ok(archive_dir)
 }
 
+pub fn archive_single_wav_track(
+    ffmpeg_bin: &Path,
+    wav_path: &Path,
+    output_dir: &Path,
+    vault_dir: &Path,
+    ogg_name: &str,
+    verbose: bool,
+) -> Result<PathBuf> {
+    let archive_dir = build_audio_archive_dir_for_output(vault_dir, output_dir);
+    let started = Instant::now();
+
+    let spinner = if verbose {
+        let pb = ProgressBar::new_spinner();
+        let style = ProgressStyle::with_template("  {spinner:.cyan} [{elapsed_precise}] {msg}")
+            .unwrap_or_else(|_| ProgressStyle::default_spinner());
+        pb.set_style(style);
+        pb.set_message("Compressing audio to .ogg...".to_string());
+        pb.enable_steady_tick(Duration::from_millis(120));
+        Some(pb)
+    } else {
+        None
+    };
+
+    let result = compress_if_nonempty(ffmpeg_bin, wav_path, &archive_dir.join(ogg_name));
+    if let Some(pb) = spinner {
+        pb.finish_and_clear();
+    }
+    result?;
+
+    if verbose {
+        println!(
+            "  ✓ Audio archived (.ogg) in {:.1}s: {}",
+            started.elapsed().as_secs_f64(),
+            archive_dir.display()
+        );
+    }
+    Ok(archive_dir)
+}
+
 fn compress_if_nonempty(ffmpeg_bin: &Path, wav: &Path, ogg: &Path) -> Result<()> {
-    if wav.exists() && fs::metadata(wav)?.len() >= 3_200 {
+    if wav.exists() && fs::metadata(wav)?.len() >= MIN_NONEMPTY_WAV_BYTES {
         compress_wav_to_ogg(ffmpeg_bin, wav, ogg)?;
     }
     Ok(())

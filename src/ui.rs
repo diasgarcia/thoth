@@ -2,7 +2,10 @@ use std::io::{self, IsTerminal, Write};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
+};
 use crossterm::terminal;
 
 const ASCII_BANNER: &str = include_str!("../assets/banner.txt");
@@ -313,6 +316,7 @@ impl PinnedScreen {
         if self.ansi_enabled && has_interactive_console_input() {
             let _raw = RawInputGuard::enter();
             let _cursor = CursorGuard::hide(true);
+            drain_pending_events();
             loop {
                 if should_reload() {
                     return Ok(SelectOutcome::Reload(selected));
@@ -414,6 +418,7 @@ impl PinnedScreen {
         if self.ansi_enabled && has_interactive_console_input() {
             let _raw = RawInputGuard::enter();
             let _cursor = CursorGuard::hide(true);
+            drain_pending_events();
             loop {
                 let mut panel = build_panel(selected, &checked);
                 if panel.len() < 18 {
@@ -502,6 +507,8 @@ impl PinnedScreen {
     ) -> Result<Option<String>> {
         if self.ansi_enabled && has_interactive_console_input() {
             let _raw = RawInputGuard::enter();
+            let _paste = BracketedPasteGuard::enter();
+            drain_pending_events();
             let mut buf = String::new();
             let mut validation_hint: Option<&str> = None;
 
@@ -582,6 +589,7 @@ impl PinnedScreen {
         if self.ansi_enabled && has_interactive_console_input() {
             let _raw = RawInputGuard::enter();
             let _cursor = CursorGuard::hide(true);
+            drain_pending_events();
             print!("  {prompt}");
             let _ = io::stdout().flush();
             loop {
@@ -711,9 +719,10 @@ fn apply_multi_select_key(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum InputEvent {
     Char(char),
+    Paste(String),
     Backspace,
     ClearLine,
     Submit,
@@ -737,6 +746,14 @@ fn apply_input_event(
     match event {
         InputEvent::Char(ch) => {
             buf.push(ch);
+            InputStep::Continue
+        }
+        InputEvent::Paste(text) => {
+            for ch in text.chars() {
+                if ch != '\r' && ch != '\n' && !ch.is_control() {
+                    buf.push(ch);
+                }
+            }
             InputStep::Continue
         }
         InputEvent::Backspace => {
@@ -828,17 +845,45 @@ impl Drop for RawInputGuard {
     }
 }
 
+struct BracketedPasteGuard {
+    active: bool,
+}
+
+impl BracketedPasteGuard {
+    fn enter() -> Self {
+        let active = crossterm::execute!(io::stdout(), EnableBracketedPaste).is_ok();
+        Self { active }
+    }
+}
+
+impl Drop for BracketedPasteGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste);
+        }
+    }
+}
+
 fn has_interactive_console_input() -> bool {
     io::stdin().is_terminal() && io::stdout().is_terminal()
+}
+
+fn drain_pending_events() {
+    while event::poll(Duration::ZERO).unwrap_or(false) {
+        if event::read().is_err() {
+            break;
+        }
+    }
 }
 
 fn map_key_to_nav(key: KeyEvent) -> Option<NavKey> {
     if key.kind == KeyEventKind::Release {
         return None;
     }
+    let is_repeat = key.kind == KeyEventKind::Repeat;
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
-        return Some(NavKey::Interrupt);
+        return (!is_repeat).then_some(NavKey::Interrupt);
     }
     if ctrl {
         return None;
@@ -846,10 +891,10 @@ fn map_key_to_nav(key: KeyEvent) -> Option<NavKey> {
     match key.code {
         KeyCode::Up | KeyCode::Char('k' | 'K' | 'w' | 'W') => Some(NavKey::Up),
         KeyCode::Down | KeyCode::Char('j' | 'J' | 's' | 'S') => Some(NavKey::Down),
-        KeyCode::Char(' ') => Some(NavKey::Space),
-        KeyCode::Char('a' | 'A') => Some(NavKey::ToggleAll),
-        KeyCode::Enter => Some(NavKey::Enter),
-        KeyCode::Esc => Some(NavKey::Escape),
+        KeyCode::Char(' ') if !is_repeat => Some(NavKey::Space),
+        KeyCode::Char('a' | 'A') if !is_repeat => Some(NavKey::ToggleAll),
+        KeyCode::Enter if !is_repeat => Some(NavKey::Enter),
+        KeyCode::Esc if !is_repeat => Some(NavKey::Escape),
         _ => None,
     }
 }
@@ -858,28 +903,37 @@ fn map_key_to_input(key: KeyEvent) -> Option<InputEvent> {
     if key.kind == KeyEventKind::Release {
         return None;
     }
+    let is_repeat = key.kind == KeyEventKind::Repeat;
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
-        return Some(InputEvent::Cancel);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    // On Windows (and AltGr keyboard layouts), AltGr characters such as `ç`, `/`,
+    // or pasted Unicode symbols arrive with both CONTROL and ALT modifiers set.
+    let ctrl_only = ctrl && !alt;
+    if ctrl_only && matches!(key.code, KeyCode::Char('c' | 'C')) {
+        return (!is_repeat).then_some(InputEvent::Cancel);
     }
-    if ctrl && matches!(key.code, KeyCode::Char('u' | 'U') | KeyCode::Backspace) {
-        return Some(InputEvent::ClearLine);
+    if ctrl_only && matches!(key.code, KeyCode::Char('u' | 'U') | KeyCode::Backspace) {
+        return (!is_repeat).then_some(InputEvent::ClearLine);
     }
     match key.code {
-        KeyCode::Esc => Some(InputEvent::Cancel),
-        KeyCode::Enter => Some(InputEvent::Submit),
+        KeyCode::Esc if !is_repeat => Some(InputEvent::Cancel),
+        KeyCode::Enter if !is_repeat => Some(InputEvent::Submit),
         KeyCode::Backspace => Some(InputEvent::Backspace),
-        KeyCode::Char(ch) if !ctrl && !ch.is_control() => Some(InputEvent::Char(ch)),
+        KeyCode::Char(ch) if !ctrl_only && !ch.is_control() => Some(InputEvent::Char(ch)),
         _ => None,
     }
 }
 
 fn read_input_event() -> Result<InputEvent> {
     loop {
-        if let Event::Key(key) = event::read()?
-            && let Some(ev) = map_key_to_input(key)
-        {
-            return Ok(ev);
+        match event::read()? {
+            Event::Key(key) => {
+                if let Some(ev) = map_key_to_input(key) {
+                    return Ok(ev);
+                }
+            }
+            Event::Paste(text) => return Ok(InputEvent::Paste(text)),
+            _ => {}
         }
     }
 }
@@ -1191,5 +1245,60 @@ mod tests {
         assert_eq!(nav_interrupt, Some(NavKey::Interrupt));
         assert_eq!(input_clear, Some(InputEvent::ClearLine));
         assert_eq!(input_char, Some(InputEvent::Char('ç')));
+    }
+
+    #[test]
+    fn ignores_repeat_events_for_enter_and_escape_while_allowing_navigation_and_editing_repeats() {
+        let repeat_enter =
+            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat);
+        let repeat_esc =
+            KeyEvent::new_with_kind(KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Repeat);
+        let repeat_down =
+            KeyEvent::new_with_kind(KeyCode::Down, KeyModifiers::NONE, KeyEventKind::Repeat);
+        let repeat_bs =
+            KeyEvent::new_with_kind(KeyCode::Backspace, KeyModifiers::NONE, KeyEventKind::Repeat);
+
+        let nav_enter = map_key_to_nav(repeat_enter);
+        let nav_esc = map_key_to_nav(repeat_esc);
+        let nav_down = map_key_to_nav(repeat_down);
+        let input_enter = map_key_to_input(repeat_enter);
+        let input_esc = map_key_to_input(repeat_esc);
+        let input_bs = map_key_to_input(repeat_bs);
+
+        assert_eq!(nav_enter, None);
+        assert_eq!(nav_esc, None);
+        assert_eq!(nav_down, Some(NavKey::Down));
+        assert_eq!(input_enter, None);
+        assert_eq!(input_esc, None);
+        assert_eq!(input_bs, Some(InputEvent::Backspace));
+    }
+
+    #[test]
+    fn accepts_altgr_characters_reported_with_ctrl_and_alt_modifiers() {
+        let altgr_cedilla = KeyEvent::new(
+            KeyCode::Char('ç'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
+        let cedilla_event = map_key_to_input(altgr_cedilla);
+        let cancel_event = map_key_to_input(ctrl_c);
+
+        assert_eq!(cedilla_event, Some(InputEvent::Char('ç')));
+        assert_eq!(cancel_event, Some(InputEvent::Cancel));
+    }
+
+    #[test]
+    fn handles_bracketed_paste_stripping_line_breaks() {
+        let mut buf = String::new();
+        let pasted = "\"C:\\Users\\rafael\\Documents\\Gravações de som\\memo.m4a\"\r\n".to_string();
+
+        let step = apply_input_event(&mut buf, InputEvent::Paste(pasted), None, false);
+
+        assert_eq!(step, InputStep::Continue);
+        assert_eq!(
+            buf,
+            "\"C:\\Users\\rafael\\Documents\\Gravações de som\\memo.m4a\""
+        );
     }
 }

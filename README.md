@@ -89,9 +89,10 @@ thoth ui
 ### CLI Usage
 
 ```bash
-thoth start [name]   # Record mic + system audio in the background
-thoth stop           # Stop recording and enqueue it
-thoth process        # Transcribe, diarize remote speakers & generate Obsidian notes
+thoth start [name]    # Record mic + system audio in the background
+thoth stop            # Stop recording and enqueue it
+thoth process         # Transcribe, diarize remote speakers & generate Obsidian notes
+thoth import call.m4a # Import an existing audio file (.m4a, .mp3, .ogg, .wav, ...)
 ```
 
 ## What It Does
@@ -101,6 +102,7 @@ thoth process        # Transcribe, diarize remote speakers & generate Obsidian n
 - **Local ONNX speaker diarization:** separates remote call participants (`Speaker 1`, `Speaker 2`, …) offline via `sherpa-onnx` (PyAnnote 3.0 + WeSpeaker ResNet34-LM) with zero Python dependencies.
 - **Obsidian-native notes:** generates YAML frontmatter, `Key Points`, `Decisions`, `Action Items`, reusable tags (`.thoth-index.toml`), and validated `[[wikilinks]]`.
 - **Local or cloud LLMs:** auto-manages local `ollama serve` (offline) or connects to DeepSeek, OpenAI, Groq, OpenRouter, or any OpenAI-compatible API.
+- **External audio import:** transcribe and summarize existing audio/video files (`.m4a`, `.mp3`, `.ogg`, `.wav`, `.mp4`, etc.) via `thoth import <path>` (multi-speaker diarization by default, or `--solo` for voice notes).
 - **Reprocess existing notes:** re-summarize with a different LLM or re-transcribe archived `.ogg` audio across one, several, or all notes (`thoth reprocess`).
 
 ## Commands
@@ -111,6 +113,7 @@ thoth start [name]            Start background dual-track recording
 thoth status                  Show active recording and pending queue
 thoth stop                    Stop active recording and enqueue it
 thoth process [--last [N]]    Transcribe and summarize pending recordings
+thoth import <path> [--solo]  Import an external audio file into Obsidian notes
 thoth reprocess [--full]      Re-summarize or re-transcribe existing vault notes
 thoth config                  Run setup wizard (Express or Custom)
 thoth update [--check]        Check GitHub Releases and update thoth in place

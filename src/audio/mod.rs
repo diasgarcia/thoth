@@ -8,13 +8,15 @@ pub mod linux_capture;
 pub mod macos_capture;
 
 use std::fs;
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
+use hound::WavReader;
 use rubato::{FftFixedIn, Resampler};
 
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
+pub const MIN_NONEMPTY_WAV_BYTES: u64 = 3_200;
 pub const MIC_WAV_NAME: &str = "mic.wav";
 pub const SYSTEM_WAV_NAME: &str = "system.wav";
 
@@ -145,6 +147,29 @@ pub fn downsample_to_mono_16k(
     Ok(out)
 }
 
+pub fn resolve_ffmpeg_bin(configured: &Path) -> Result<PathBuf> {
+    if configured.is_file() {
+        return Ok(configured.to_path_buf());
+    }
+    let bin_name = crate::platform::exe_name("ffmpeg");
+    if let Some(found) = crate::setup::find_on_path(&bin_name) {
+        return Ok(found);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for candidate in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
+            let path = Path::new(candidate);
+            if path.is_file() {
+                return Ok(path.to_path_buf());
+            }
+        }
+    }
+    bail!(
+        "ffmpeg not found at {} or on PATH (run `thoth config` to install it)",
+        configured.display()
+    );
+}
+
 pub fn compress_wav_to_ogg(ffmpeg_bin: &Path, wav_path: &Path, ogg_path: &Path) -> Result<()> {
     if !wav_path.exists() {
         return Ok(());
@@ -154,7 +179,7 @@ pub fn compress_wav_to_ogg(ffmpeg_bin: &Path, wav_path: &Path, ogg_path: &Path) 
     }
 
     let mut cmd = Command::new(ffmpeg_bin);
-    cmd.args(["-y", "-i"])
+    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(wav_path)
         .args([
             "-c:a",
@@ -166,7 +191,8 @@ pub fn compress_wav_to_ogg(ffmpeg_bin: &Path, wav_path: &Path, ogg_path: &Path) 
             "-application",
             "voip",
         ])
-        .arg(ogg_path);
+        .arg(ogg_path)
+        .stdin(Stdio::null());
     crate::platform::configure_background_cmd(&mut cmd);
     let output = cmd
         .output()
@@ -180,19 +206,34 @@ pub fn compress_wav_to_ogg(ffmpeg_bin: &Path, wav_path: &Path, ogg_path: &Path) 
     Ok(())
 }
 
-pub fn decode_ogg_to_wav_16k(ffmpeg_bin: &Path, ogg_path: &Path, wav_path: &Path) -> Result<()> {
-    if !ogg_path.exists() {
-        return Ok(());
+pub fn decode_audio_to_wav_16k(
+    ffmpeg_bin: &Path,
+    input_path: &Path,
+    wav_path: &Path,
+) -> Result<()> {
+    if !input_path.is_file() {
+        bail!("audio file not found: {}", input_path.display());
     }
     if let Some(parent) = wav_path.parent() {
         fs::create_dir_all(parent)?;
     }
 
     let mut cmd = Command::new(ffmpeg_bin);
-    cmd.args(["-y", "-i"])
-        .arg(ogg_path)
-        .args(["-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
-        .arg(wav_path);
+    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(input_path)
+        .args([
+            "-vn",
+            "-sn",
+            "-dn",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+        ])
+        .arg(wav_path)
+        .stdin(Stdio::null());
 
     crate::platform::configure_background_cmd(&mut cmd);
 
@@ -210,6 +251,25 @@ pub fn decode_ogg_to_wav_16k(ffmpeg_bin: &Path, ogg_path: &Path, wav_path: &Path
     }
 
     Ok(())
+}
+
+pub fn decode_ogg_to_wav_16k(ffmpeg_bin: &Path, ogg_path: &Path, wav_path: &Path) -> Result<()> {
+    if !ogg_path.exists() {
+        return Ok(());
+    }
+    decode_audio_to_wav_16k(ffmpeg_bin, ogg_path, wav_path)
+}
+
+pub fn read_wav_duration_secs(wav_path: &Path) -> Result<u64> {
+    let reader = WavReader::open(wav_path)
+        .with_context(|| format!("failed to read decoded WAV {}", wav_path.display()))?;
+    let spec = reader.spec();
+    if spec.sample_rate == 0 {
+        bail!("invalid WAV sample rate (0 Hz) in {}", wav_path.display());
+    }
+    let frames = u64::from(reader.duration());
+    let sample_rate = u64::from(spec.sample_rate);
+    Ok((frames + sample_rate / 2) / sample_rate)
 }
 
 pub fn record_session_until_stop(session_dir: &Path) -> Result<()> {
@@ -254,5 +314,48 @@ mod tests {
         let pcm = downsample_to_mono_16k(&hot, 2, 16_000).expect("resample");
 
         assert_eq!(pcm, vec![i16::MAX, -i16::MAX]);
+    }
+
+    #[test]
+    fn reads_exact_duration_from_16khz_mono_wav() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wav_path = dir.path().join("sample.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: TARGET_SAMPLE_RATE,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&wav_path, spec).expect("create wav");
+        for _ in 0..(TARGET_SAMPLE_RATE * 3) {
+            writer.write_sample(0i16).expect("write sample");
+        }
+        writer.finalize().expect("finalize wav");
+
+        let secs = read_wav_duration_secs(&wav_path).expect("read duration");
+
+        assert_eq!(secs, 3);
+    }
+
+    #[test]
+    fn rejects_invalid_wav_when_reading_duration() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bad_wav = dir.path().join("corrupt.wav");
+        fs::write(&bad_wav, b"not-a-wav").expect("write");
+
+        let result = read_wav_duration_secs(&bad_wav);
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn resolves_existing_configured_ffmpeg_binary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_ffmpeg = dir.path().join(crate::platform::exe_name("ffmpeg"));
+        fs::write(&fake_ffmpeg, b"stub").expect("write");
+
+        let resolved = resolve_ffmpeg_bin(&fake_ffmpeg).expect("resolve");
+
+        assert_eq!(resolved, fake_ffmpeg);
     }
 }
