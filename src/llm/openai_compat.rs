@@ -4,7 +4,10 @@ use anyhow::{Context, Result, bail};
 use indicatif::{ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
 
-use crate::llm::{Summarizer, SummaryOutput, SummaryRequest, build_prompt, parse_summary_json};
+use crate::llm::{
+    OPENAI_CHUNK_CHARS, OPENAI_MAX_SINGLE_PASS_CHARS, Summarizer, SummaryOutput, SummaryRequest,
+    parse_summary_json, summarize_with_chunking,
+};
 
 pub struct OpenAiCompatClient {
     base_url: String,
@@ -16,7 +19,8 @@ pub struct OpenAiCompatClient {
 struct ChatRequest<'a> {
     model: &'a str,
     temperature: f32,
-    response_format: ResponseFormat<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<ResponseFormat<'a>>,
     messages: Vec<ChatMessage<'a>>,
 }
 
@@ -40,6 +44,8 @@ struct ChatResponse {
 #[derive(Deserialize)]
 struct ChatChoice {
     message: ChatChoiceMessage,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -73,19 +79,18 @@ impl OpenAiCompatClient {
     }
 }
 
-impl Summarizer for OpenAiCompatClient {
-    fn summarize(&self, req: &SummaryRequest<'_>) -> Result<SummaryOutput> {
-        let prompt = build_prompt(req);
+impl OpenAiCompatClient {
+    fn complete(&self, prompt: &str, json_mode: bool, stage_label: &str) -> Result<String> {
         let url = format!("{}/chat/completions", self.base_url);
         let body = ChatRequest {
             model: &self.model,
             temperature: 0.2,
-            response_format: ResponseFormat {
+            response_format: json_mode.then_some(ResponseFormat {
                 kind: "json_object",
-            },
+            }),
             messages: vec![ChatMessage {
                 role: "user",
-                content: &prompt,
+                content: prompt,
             }],
         };
 
@@ -94,7 +99,7 @@ impl Summarizer for OpenAiCompatClient {
         let style = ProgressStyle::with_template("  {spinner:.cyan} [{elapsed_precise}] {msg}")
             .unwrap_or_else(|_| ProgressStyle::default_spinner());
         spinner.set_style(style);
-        spinner.set_message(format!("Summarizing with {}...", self.model));
+        spinner.set_message(format!("{stage_label} with {}...", self.model));
         spinner.enable_steady_tick(Duration::from_millis(120));
 
         let agent = ureq::AgentBuilder::new()
@@ -120,20 +125,59 @@ impl Summarizer for OpenAiCompatClient {
             }
         };
 
-        let content = resp
+        let choice = resp
             .choices
             .into_iter()
             .next()
-            .and_then(|c| c.message.content)
+            .context("LLM API returned no choices")?;
+        let finish_reason = choice.finish_reason;
+        let content = choice
+            .message
+            .content
             .context("LLM API returned no message content")?;
 
+        if content.trim().is_empty() {
+            if finish_reason.as_deref() == Some("length") {
+                bail!(
+                    "LLM API hit its output token limit before emitting a response (model '{}')",
+                    self.model
+                );
+            }
+            bail!(
+                "LLM API returned empty message content (model '{}', finish_reason: {:?})",
+                self.model,
+                finish_reason
+            );
+        }
+
         println!(
-            "  ✓ Summarized with {} in {:.1}s",
+            "  ✓ {stage_label} with {} in {:.1}s",
             self.model,
             started.elapsed().as_secs_f64()
         );
 
-        parse_summary_json(&content)
+        Ok(content)
+    }
+}
+
+impl Summarizer for OpenAiCompatClient {
+    fn summarize(&self, req: &SummaryRequest<'_>) -> Result<SummaryOutput> {
+        summarize_with_chunking(
+            req,
+            OPENAI_MAX_SINGLE_PASS_CHARS,
+            OPENAI_CHUNK_CHARS,
+            |idx, total, chunk_prompt| {
+                self.complete(
+                    chunk_prompt,
+                    false,
+                    &format!("Summarizing part {idx}/{total}"),
+                )
+            },
+            |final_prompt| {
+                let content = self.complete(final_prompt, true, "Summarized")?;
+                parse_summary_json(&content)
+            },
+        )
     }
 }
 

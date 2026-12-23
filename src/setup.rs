@@ -46,18 +46,6 @@ const FFMPEG_MACOS_EVERMEET_URL: &str = "https://evermeet.cx/ffmpeg/getrelease/z
 #[cfg(windows)]
 const FFMPEG_ESSENTIALS_FALLBACK_URL: &str =
     "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
-const SHERPA_ONNX_LATEST_RELEASE_WEB: &str =
-    "https://github.com/k2-fsa/sherpa-onnx/releases/latest";
-const SHERPA_ONNX_DOWNLOAD_BASE: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download";
-const SHERPA_ONNX_FALLBACK_TAG: &str = "v2.0.4";
-const PYANNOTE_SEG_ARCHIVE_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2";
-const WESPEAKER_EMB_MODEL_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx";
-
-pub const DIARIZATION_BIN_NAME: &str = if cfg!(windows) {
-    "sherpa-onnx-offline-speaker-diarization.exe"
-} else {
-    "sherpa-onnx-offline-speaker-diarization"
-};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReleaseAsset {
@@ -718,20 +706,6 @@ pub fn extract_release_tag_from_url(url: &str) -> Option<String> {
     Some(tag.to_string())
 }
 
-pub fn sherpa_onnx_windows_archive_name(tag: &str) -> String {
-    format!("sherpa-onnx-{tag}-win-x64-shared-MT-Release-no-tts.tar.bz2")
-}
-
-pub fn sherpa_onnx_archive_name_for_platform(tag: &str) -> String {
-    if cfg!(windows) {
-        sherpa_onnx_windows_archive_name(tag)
-    } else if cfg!(target_os = "macos") {
-        format!("sherpa-onnx-{tag}-osx-arm64-shared-no-tts.tar.bz2")
-    } else {
-        format!("sherpa-onnx-{tag}-linux-x64-shared-no-tts.tar.bz2")
-    }
-}
-
 fn resolve_github_latest_tag(latest_web_url: &str) -> Option<String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
@@ -880,11 +854,6 @@ fn resolve_linux_whisper_asset() -> ReleaseAsset {
     }
 }
 
-fn resolve_sherpa_onnx_latest_tag() -> String {
-    resolve_github_latest_tag(SHERPA_ONNX_LATEST_RELEASE_WEB)
-        .unwrap_or_else(|| SHERPA_ONNX_FALLBACK_TAG.to_string())
-}
-
 pub fn extract_tar_reader_matching<R, F>(reader: R, mut filter: F) -> Result<usize>
 where
     R: Read,
@@ -936,16 +905,6 @@ where
     }
 
     Ok(extracted)
-}
-
-pub fn extract_tar_bz2_matching<F>(archive_path: &Path, filter: F) -> Result<usize>
-where
-    F: FnMut(&Path) -> Option<PathBuf>,
-{
-    let file = File::open(archive_path)
-        .with_context(|| format!("failed to open archive {}", archive_path.display()))?;
-    let decoder = bzip2_rs::DecoderReader::new(file);
-    extract_tar_reader_matching(decoder, filter)
 }
 
 pub fn extract_tar_gz_matching<F>(archive_path: &Path, filter: F) -> Result<usize>
@@ -1054,92 +1013,6 @@ fn find_file_recursive(root: &Path, target_filename: &str) -> Option<PathBuf> {
         }
     }
     None
-}
-
-pub fn ensure_diarization_tools(
-    target_bin: &Path,
-    seg_model: &Path,
-    emb_model: &Path,
-) -> Result<(PathBuf, PathBuf, PathBuf)> {
-    if !target_bin.is_file() {
-        let dest_dir = target_bin
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-        fs::create_dir_all(&dest_dir)?;
-
-        let tag = resolve_sherpa_onnx_latest_tag();
-        let archive_name = sherpa_onnx_archive_name_for_platform(&tag);
-        let url = format!("{SHERPA_ONNX_DOWNLOAD_BASE}/{tag}/{archive_name}");
-        let archive_path = dest_dir.join(".sherpa-onnx-download.tar.bz2");
-
-        download_file_with_progress(&url, &archive_path, &archive_name)?;
-        let extract_res = extract_tar_bz2_matching(&archive_path, |entry_path| {
-            let name = entry_path.file_name()?.to_str()?;
-            if name.eq_ignore_ascii_case(DIARIZATION_BIN_NAME) {
-                Some(target_bin.to_path_buf())
-            } else if is_shared_lib_filename(name) {
-                Some(dest_dir.join(name))
-            } else {
-                None
-            }
-        });
-        let _ = fs::remove_file(&archive_path);
-        extract_res?;
-
-        if !target_bin.is_file() {
-            bail!(
-                "downloaded {archive_name} but {DIARIZATION_BIN_NAME} was not found inside the archive"
-            );
-        }
-        platform::set_executable_permission(target_bin);
-    }
-
-    if !seg_model.is_file() {
-        let models_dir = seg_model
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-        fs::create_dir_all(&models_dir)?;
-
-        let archive_path = models_dir.join(".pyannote-seg-download.tar.bz2");
-        download_file_with_progress(
-            PYANNOTE_SEG_ARCHIVE_URL,
-            &archive_path,
-            "pyannote-segmentation-3.0.tar.bz2",
-        )?;
-        let extract_res = extract_tar_bz2_matching(&archive_path, |entry_path| {
-            let name = entry_path.file_name()?.to_str()?;
-            if name.eq_ignore_ascii_case("model.onnx") {
-                Some(seg_model.to_path_buf())
-            } else {
-                None
-            }
-        });
-        let _ = fs::remove_file(&archive_path);
-        extract_res?;
-
-        if !seg_model.is_file() {
-            bail!("downloaded PyAnnote segmentation archive but model.onnx was not found");
-        }
-    }
-
-    if !emb_model.is_file() {
-        if let Some(parent) = emb_model.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        download_file_with_progress(
-            WESPEAKER_EMB_MODEL_URL,
-            emb_model,
-            "wespeaker-resnet34-lm.onnx",
-        )?;
-    }
-
-    Ok((
-        target_bin.to_path_buf(),
-        seg_model.to_path_buf(),
-        emb_model.to_path_buf(),
-    ))
 }
 
 pub fn ensure_installed_in_user_path(tools_root: &Path, auto_confirm: bool) -> Result<()> {
@@ -1964,34 +1837,25 @@ mod tests {
     }
 
     #[test]
-    fn builds_sherpa_onnx_windows_archive_name_from_release_tag() {
-        let url = "https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.4";
-
-        let tag = extract_release_tag_from_url(url);
-        let archive = tag.as_deref().map(sherpa_onnx_windows_archive_name);
-
-        assert_eq!(tag.as_deref(), Some("v2.0.4"));
-        assert_eq!(
-            archive.as_deref(),
-            Some("sherpa-onnx-v2.0.4-win-x64-shared-MT-Release-no-tts.tar.bz2")
-        );
-    }
-
-    #[test]
-    fn extracts_only_diarization_exe_and_dlls_from_tar_stream() {
+    fn extracts_only_matching_binary_and_shared_libs_from_tar_stream() {
         let dir = tempdir().expect("tempdir");
-        let dest = dir.path().join("diarization");
-        let target_bin = dest.join(DIARIZATION_BIN_NAME);
+        let dest = dir.path().join("whisper");
+        let target_bin = dest.join("whisper-cli");
+        let lib_name = if cfg!(windows) {
+            "whisper.dll"
+        } else if cfg!(target_os = "macos") {
+            "libwhisper.dylib"
+        } else {
+            "libwhisper.so"
+        };
+        let lib_entry = format!("bundle/lib/{lib_name}");
         let mut tar_bytes = Vec::new();
         {
             let mut builder = tar::Builder::new(&mut tar_bytes);
             let files: &[(&str, &[u8])] = &[
-                (
-                    &format!("sherpa/bin/{DIARIZATION_BIN_NAME}"),
-                    b"fake-diarizer",
-                ),
-                ("sherpa/bin/onnxruntime.dll", b"fake-ort-dll"),
-                ("sherpa/bin/other-unused-tool.exe", b"ignore-me"),
+                ("bundle/bin/whisper-cli", b"fake-whisper"),
+                (&lib_entry, b"fake-lib"),
+                ("bundle/bin/other-unused-tool", b"ignore-me"),
             ];
             for (path, data) in files {
                 let mut header = tar::Header::new_gnu();
@@ -2007,9 +1871,9 @@ mod tests {
 
         let count = extract_tar_reader_matching(tar_bytes.as_slice(), |entry| {
             let name = entry.file_name()?.to_str()?;
-            if name.eq_ignore_ascii_case(DIARIZATION_BIN_NAME) {
+            if name == "whisper-cli" {
                 Some(target_bin.clone())
-            } else if name.to_lowercase().ends_with(".dll") {
+            } else if is_shared_lib_filename(name) {
                 Some(dest.join(name))
             } else {
                 None
@@ -2018,12 +1882,12 @@ mod tests {
         .expect("extract tar");
 
         assert_eq!(count, 2);
-        assert_eq!(fs::read(&target_bin).expect("read bin"), b"fake-diarizer");
+        assert_eq!(fs::read(&target_bin).expect("read bin"), b"fake-whisper");
         assert_eq!(
-            fs::read(dest.join("onnxruntime.dll")).expect("read dll"),
-            b"fake-ort-dll"
+            fs::read(dest.join(lib_name)).expect("read lib"),
+            b"fake-lib"
         );
-        assert!(!dest.join("other-unused-tool.exe").exists());
+        assert!(!dest.join("other-unused-tool").exists());
     }
 
     #[test]

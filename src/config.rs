@@ -12,9 +12,9 @@ use crate::platform;
 #[cfg(windows)]
 use crate::setup::write_windows_user_env;
 use crate::setup::{
-    DIARIZATION_BIN_NAME, download_file_with_progress, ensure_diarization_tools,
-    ensure_ffmpeg_binary, ensure_installed_in_user_path, ensure_installed_with_options,
-    ensure_ollama_binary, ensure_whisper_binary, find_on_path, paths_equal,
+    download_file_with_progress, ensure_ffmpeg_binary, ensure_installed_in_user_path,
+    ensure_installed_with_options, ensure_ollama_binary, ensure_whisper_binary, find_on_path,
+    paths_equal,
 };
 use crate::ui::{PanelLine, PinnedScreen, SelectOption, StepItem, StepState};
 
@@ -24,9 +24,6 @@ const DEFAULT_DEEPSEEK_URL: &str = "https://api.deepseek.com";
 const DEFAULT_DEEPSEEK_MODEL: &str = "deepseek-flash";
 const DEFAULT_WHISPER_MODEL: &str = "ggml-large-v3.bin";
 const DEFAULT_WHISPER_VAD_MODEL: &str = "ggml-silero-v6.2.0.bin";
-const DEFAULT_DIARIZATION_SEG_MODEL: &str = "pyannote-segmentation-3.0.onnx";
-const DEFAULT_DIARIZATION_EMB_MODEL: &str = "wespeaker-resnet34-lm.onnx";
-pub const DEFAULT_DIARIZATION_THRESHOLD: f32 = 0.65;
 const WHISPER_HF_BASE: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
 const SILERO_VAD_HF_URL: &str =
     "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin";
@@ -66,16 +63,6 @@ pub struct Config {
     pub llm_api_key: Option<String>,
     pub summary_language: String,
     pub speaker_name: String,
-    #[serde(default)]
-    pub diarization_enabled: bool,
-    #[serde(default = "Config::default_diarization_bin")]
-    pub diarization_bin: PathBuf,
-    #[serde(default = "Config::default_diarization_seg_model")]
-    pub diarization_seg_model: PathBuf,
-    #[serde(default = "Config::default_diarization_emb_model")]
-    pub diarization_emb_model: PathBuf,
-    #[serde(default = "Config::default_diarization_threshold")]
-    pub diarization_threshold: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,28 +122,6 @@ impl Config {
         find_on_path(&exe).unwrap_or_else(|| Self::default_tools_root().join("ollama").join(exe))
     }
 
-    pub fn default_diarization_bin() -> PathBuf {
-        Self::default_tools_root()
-            .join("diarization")
-            .join(DIARIZATION_BIN_NAME)
-    }
-
-    pub fn default_diarization_seg_model() -> PathBuf {
-        Self::default_tools_root()
-            .join("models")
-            .join(DEFAULT_DIARIZATION_SEG_MODEL)
-    }
-
-    pub fn default_diarization_emb_model() -> PathBuf {
-        Self::default_tools_root()
-            .join("models")
-            .join(DEFAULT_DIARIZATION_EMB_MODEL)
-    }
-
-    pub fn default_diarization_threshold() -> f32 {
-        DEFAULT_DIARIZATION_THRESHOLD
-    }
-
     pub fn defaults() -> Self {
         Self::defaults_for_tools_root(&Self::default_tools_root())
     }
@@ -182,11 +147,6 @@ impl Config {
             llm_api_key: None,
             summary_language: DEFAULT_SUMMARY_LANGUAGE.to_string(),
             speaker_name: Self::default_speaker_name(),
-            diarization_enabled: false,
-            diarization_bin: tools.join("diarization").join(DIARIZATION_BIN_NAME),
-            diarization_seg_model: tools.join("models").join(DEFAULT_DIARIZATION_SEG_MODEL),
-            diarization_emb_model: tools.join("models").join(DEFAULT_DIARIZATION_EMB_MODEL),
-            diarization_threshold: DEFAULT_DIARIZATION_THRESHOLD,
         }
     }
 
@@ -299,6 +259,14 @@ struct LlmChoice {
 
 pub fn run_setup_wizard(
     existing: Option<&Config>,
+    screen: Option<&mut PinnedScreen>,
+) -> Result<Option<Config>> {
+    run_config_editor(existing, None, screen)
+}
+
+pub fn run_config_editor(
+    existing: Option<&Config>,
+    save_path: Option<&Path>,
     mut screen: Option<&mut PinnedScreen>,
 ) -> Result<Option<Config>> {
     let base = existing.cloned().unwrap_or_else(Config::defaults);
@@ -328,7 +296,6 @@ pub fn run_setup_wizard(
             PanelLine::normal(format!("  • Vault   : {}", base.vault_dir.display())),
             PanelLine::normal(format!("  • Whisper : {flavor} + {rec_whisper}")),
             PanelLine::normal("  • VAD     : Silero v6.2.0 + FFmpeg"),
-            PanelLine::normal("  • Diarize : ONNX (PyAnnote 3.0 + WeSpeaker)"),
             PanelLine::normal(format!("  • LLM     : Portable Ollama + {rec_ollama}")),
             PanelLine::empty(),
             PanelLine::dim("Fully automatic (~7–10 GB download, 100% offline)."),
@@ -385,7 +352,301 @@ pub fn run_setup_wizard(
         }
     }
 
-    run_custom_setup(&base, gpu.as_ref(), screen)
+    run_modular_config_menu(&base, save_path, gpu.as_ref(), screen)
+}
+
+fn run_modular_config_menu(
+    base: &Config,
+    save_path: Option<&Path>,
+    gpu: Option<&GpuInfo>,
+    mut screen: Option<&mut PinnedScreen>,
+) -> Result<Option<Config>> {
+    let mut cfg = base.clone();
+    let mut changed = false;
+    let mut status_banner: Option<String> = None;
+
+    let persist = |cfg: &Config| -> Result<()> {
+        if let Some(path) = save_path {
+            cfg.save(path)?;
+        }
+        Ok(())
+    };
+
+    loop {
+        let provider_name = match cfg.llm_provider {
+            LlmProvider::Ollama => "Ollama (local)",
+            LlmProvider::OpenaiCompatible => "OpenAI-compatible API",
+        };
+        let whisper_name = cfg
+            .whisper_model
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| cfg.whisper_model.display().to_string());
+
+        let prepend_banner = |mut lines: Vec<PanelLine>| {
+            if let Some(ref msg) = status_banner {
+                lines.insert(0, PanelLine::empty());
+                lines.insert(0, PanelLine::green(msg.clone()));
+            }
+            lines
+        };
+
+        let llm_preview = prepend_banner(vec![
+            PanelLine::gold("LLM provider & model"),
+            PanelLine::empty(),
+            PanelLine::normal(format!("Provider : {provider_name}")),
+            PanelLine::normal(format!("Model    : {}", cfg.llm_model)),
+            PanelLine::normal(format!("Endpoint : {}", cfg.llm_base_url)),
+            PanelLine::empty(),
+            PanelLine::dim("Changes save immediately — press Esc when done."),
+        ]);
+
+        let whisper_preview = prepend_banner(vec![
+            PanelLine::gold("Whisper & transcription"),
+            PanelLine::empty(),
+            PanelLine::normal(format!("Model    : {whisper_name}")),
+            PanelLine::normal(format!("Language : {}", cfg.whisper_language)),
+            PanelLine::normal(format!(
+                "VAD      : {}",
+                if cfg.whisper_vad_model.is_some() {
+                    "Silero VAD"
+                } else {
+                    "Disabled"
+                }
+            )),
+            PanelLine::empty(),
+            PanelLine::dim("Changes save immediately — press Esc when done."),
+        ]);
+
+        let general_preview = prepend_banner(vec![
+            PanelLine::gold("General & vault profile"),
+            PanelLine::empty(),
+            PanelLine::normal(format!("Vault    : {}", cfg.vault_dir.display())),
+            PanelLine::normal(format!("Speaker  : {}", cfg.speaker_name)),
+            PanelLine::normal(format!("Summary  : {}", cfg.summary_language)),
+            PanelLine::empty(),
+            PanelLine::dim("Changes save immediately — press Esc when done."),
+        ]);
+
+        let full_wizard_preview = prepend_banner(vec![
+            PanelLine::cyan("Run full setup wizard"),
+            PanelLine::empty(),
+            PanelLine::dim("Re-run the complete step-by-step setup (install folder,"),
+            PanelLine::dim("PATH, FFmpeg, Whisper, and LLM backend)."),
+        ]);
+
+        let options = [
+            SelectOption::new(
+                format!("LLM provider & model ({})", cfg.llm_model),
+                llm_preview,
+            ),
+            SelectOption::new(
+                format!("Whisper & spoken language ({})", cfg.whisper_language),
+                whisper_preview,
+            ),
+            SelectOption::new(
+                "General (vault, speaker name, summary language)",
+                general_preview,
+            ),
+            SelectOption::new("Run full setup wizard (all steps)", full_wizard_preview),
+        ];
+
+        let pick = if let Some(s) = screen.as_deref_mut() {
+            s.select_with_preview_cancellable("Configure section (auto-saves)", &options, 0)?
+        } else {
+            let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+            Select::new()
+                .with_prompt("Configure section (auto-saves, Esc to exit)")
+                .items(&labels)
+                .default(0)
+                .interact_opt()?
+        };
+
+        let Some(choice) = pick else {
+            return Ok(changed.then_some(cfg));
+        };
+
+        match choice {
+            0 => {
+                let panel = vec![
+                    PanelLine::gold("LLM provider & model"),
+                    PanelLine::dim(gpu_summary_line(gpu)),
+                    PanelLine::empty(),
+                    PanelLine::normal(format!("Current : {} ({provider_name})", cfg.llm_model)),
+                    PanelLine::empty(),
+                    PanelLine::dim("Choose local Ollama or an OpenAI-compatible API."),
+                ];
+                if let Some(llm) = prompt_llm_choice(&cfg, gpu, &mut screen, &panel)? {
+                    cfg.llm_provider = llm.provider;
+                    cfg.llm_base_url = llm.base_url;
+                    cfg.llm_model = llm.model;
+                    cfg.llm_api_key_env = llm.api_key_env;
+                    cfg.llm_api_key = llm.api_key;
+                    cfg.ollama_bin = llm.ollama_bin;
+                    persist(&cfg)?;
+                    changed = true;
+                    status_banner = Some(format!("✓ Saved: LLM set to {}", cfg.llm_model));
+                }
+            }
+            1 => {
+                let panel = vec![
+                    PanelLine::gold("Whisper & transcription"),
+                    PanelLine::dim(gpu_summary_line(gpu)),
+                    PanelLine::empty(),
+                    PanelLine::normal(format!("Model    : {whisper_name}")),
+                    PanelLine::normal(format!("Language : {}", cfg.whisper_language)),
+                ];
+                if let Some((whisper_model, whisper_vad_model)) =
+                    configure_whisper_models(&cfg, &mut screen, &panel)?
+                    && let Some(whisper_language) = prompt_text(
+                        &mut screen,
+                        &panel,
+                        "Spoken language code (e.g. pt, en, auto)",
+                        Some(&cfg.whisper_language),
+                        false,
+                    )?
+                {
+                    cfg.whisper_model = whisper_model;
+                    cfg.whisper_vad_model = whisper_vad_model;
+                    cfg.whisper_language = whisper_language.trim().to_string();
+                    persist(&cfg)?;
+                    changed = true;
+                    status_banner = Some("✓ Saved: Whisper settings updated".to_string());
+                }
+            }
+            2 => {
+                if configure_general_section(&mut cfg, &mut screen)? {
+                    persist(&cfg)?;
+                    changed = true;
+                    status_banner = Some("✓ Saved: General settings updated".to_string());
+                }
+            }
+            _ => {
+                if let Some(full_cfg) = run_custom_setup(&cfg, gpu, screen.as_deref_mut())? {
+                    persist(&full_cfg)?;
+                    return Ok(Some(full_cfg));
+                }
+            }
+        }
+    }
+}
+
+fn configure_general_section(
+    cfg: &mut Config,
+    screen: &mut Option<&mut PinnedScreen>,
+) -> Result<bool> {
+    let vault_default = cfg.vault_dir.to_string_lossy().to_string();
+    let panel = vec![
+        PanelLine::gold("General & vault profile"),
+        PanelLine::empty(),
+        PanelLine::normal(format!("Vault   : {}", cfg.vault_dir.display())),
+        PanelLine::normal(format!("Speaker : {}", cfg.speaker_name)),
+        PanelLine::normal(format!("Summary : {}", cfg.summary_language)),
+    ];
+
+    let Some(vault_str) = prompt_text(
+        screen,
+        &panel,
+        "Obsidian vault path",
+        Some(&vault_default),
+        false,
+    )?
+    else {
+        return Ok(false);
+    };
+
+    let Some(speaker_name) = prompt_text(
+        screen,
+        &panel,
+        "Your display name (microphone track)",
+        Some(&cfg.speaker_name),
+        false,
+    )?
+    else {
+        return Ok(false);
+    };
+
+    let Some(summary_language) = prompt_text(
+        screen,
+        &panel,
+        "Summary Markdown language (e.g. pt-BR, en)",
+        Some(&cfg.summary_language),
+        false,
+    )?
+    else {
+        return Ok(false);
+    };
+
+    cfg.vault_dir = PathBuf::from(vault_str.trim());
+    cfg.speaker_name = speaker_name.trim().to_string();
+    cfg.summary_language = summary_language.trim().to_string();
+    Ok(true)
+}
+
+fn prompt_llm_choice(
+    effective_base: &Config,
+    gpu: Option<&GpuInfo>,
+    screen: &mut Option<&mut PinnedScreen>,
+    panel: &[PanelLine],
+) -> Result<Option<LlmChoice>> {
+    let provider_items = vec![
+        "Ollama (local, offline on your GPU)".to_string(),
+        "DeepSeek API (OpenAI-compatible, cloud)".to_string(),
+        "OpenAI / Groq / OpenRouter / Custom API".to_string(),
+    ];
+    let provider_default = match effective_base.llm_provider {
+        LlmProvider::Ollama => 0,
+        LlmProvider::OpenaiCompatible if effective_base.llm_base_url.contains("deepseek") => 1,
+        LlmProvider::OpenaiCompatible => 2,
+    };
+    let Some(provider_choice) = prompt_select(
+        screen,
+        panel,
+        "LLM provider for summaries",
+        &provider_items,
+        provider_default,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    match provider_choice {
+        0 => configure_ollama(effective_base, gpu, screen, panel),
+        1 => configure_openai_compat(
+            DEFAULT_DEEPSEEK_URL,
+            DEFAULT_DEEPSEEK_MODEL,
+            "DEEPSEEK_API_KEY",
+            effective_base.llm_api_key.as_deref(),
+            &effective_base.ollama_bin,
+            screen,
+            panel,
+        ),
+        _ => {
+            let default_url = if effective_base.llm_provider == LlmProvider::OpenaiCompatible {
+                effective_base.llm_base_url.as_str()
+            } else {
+                "https://api.openai.com/v1"
+            };
+            let default_model = if effective_base.llm_provider == LlmProvider::OpenaiCompatible {
+                effective_base.llm_model.as_str()
+            } else {
+                "gpt-4o-mini"
+            };
+            let default_env = effective_base
+                .llm_api_key_env
+                .as_deref()
+                .unwrap_or("OPENAI_API_KEY");
+            configure_openai_compat(
+                default_url,
+                default_model,
+                default_env,
+                effective_base.llm_api_key.as_deref(),
+                &effective_base.ollama_bin,
+                screen,
+                panel,
+            )
+        }
+    }
 }
 
 fn custom_setup_panel(gpu: Option<&GpuInfo>, steps: &[StepItem], note: &str) -> Vec<PanelLine> {
@@ -504,7 +765,7 @@ fn run_express_setup(
         PanelLine::dim(gpu_summary_line(gpu)),
         PanelLine::empty(),
         PanelLine::normal("Choose where tools, models, and your Obsidian vault live."),
-        PanelLine::dim("All models (Whisper, VAD, ONNX Diarization, Ollama) install"),
+        PanelLine::dim("All models (Whisper, Silero VAD, Ollama) install"),
         PanelLine::dim("automatically with zero extra questions."),
         PanelLine::empty(),
         PanelLine::dim("Press Enter to keep defaults, or Esc to go back."),
@@ -596,7 +857,6 @@ fn run_express_setup(
         PanelLine::normal(format!("PATH    : {path_plan_text}")),
         PanelLine::normal(format!("Whisper : {flavor} + {whisper_filename}")),
         PanelLine::normal("VAD     : Silero v6.2.0"),
-        PanelLine::normal("Diarize : ONNX (PyAnnote 3.0 + WeSpeaker)"),
         PanelLine::normal(format!("LLM     : Ollama + {ollama_model}")),
         PanelLine::empty(),
         PanelLine::dim("Downloads ~9–10 GB total on first run (100% offline)."),
@@ -633,7 +893,6 @@ fn run_express_setup(
         StepItem::pending(format!("Install whisper.cpp ({flavor})")),
         StepItem::pending("Install FFmpeg (audio archiving)"),
         StepItem::pending(format!("Download {whisper_filename} & VAD")),
-        StepItem::pending("Install ONNX speaker diarization (~62 MB)"),
         StepItem::pending("Install portable Ollama"),
         StepItem::pending(format!("Pull Ollama model ({ollama_model})")),
     ];
@@ -673,19 +932,10 @@ fn run_express_setup(
 
     steps[4].state = StepState::Active;
     render(&steps);
-    let (diarization_bin, diarization_seg_model, diarization_emb_model) = ensure_diarization_tools(
-        &effective_base.diarization_bin,
-        &effective_base.diarization_seg_model,
-        &effective_base.diarization_emb_model,
-    )?;
+    let ollama_bin = ensure_ollama_binary(&effective_base.ollama_bin, true)?;
     steps[4].state = StepState::Done;
 
     steps[5].state = StepState::Active;
-    render(&steps);
-    let ollama_bin = ensure_ollama_binary(&effective_base.ollama_bin, true)?;
-    steps[5].state = StepState::Done;
-
-    steps[6].state = StepState::Active;
     render(&steps);
     let client = OllamaClient::new(DEFAULT_OLLAMA_URL, &ollama_model, ollama_bin.clone());
     client.ensure_running()?;
@@ -693,7 +943,7 @@ fn run_express_setup(
     if !installed.iter().any(|m| m == &ollama_model) {
         client.pull_model(&ollama_model)?;
     }
-    steps[6].state = StepState::Done;
+    steps[5].state = StepState::Done;
     render(&steps);
 
     Ok(Some(Config {
@@ -712,11 +962,6 @@ fn run_express_setup(
         llm_api_key: None,
         summary_language: base.summary_language.clone(),
         speaker_name: base.speaker_name.clone(),
-        diarization_enabled: true,
-        diarization_bin,
-        diarization_seg_model,
-        diarization_emb_model,
-        diarization_threshold: base.diarization_threshold,
     }))
 }
 
@@ -773,9 +1018,6 @@ fn run_custom_setup(
         effective_base.whisper_model = rebased.whisper_model;
         effective_base.whisper_vad_model = rebased.whisper_vad_model;
         effective_base.ollama_bin = rebased.ollama_bin;
-        effective_base.diarization_bin = rebased.diarization_bin;
-        effective_base.diarization_seg_model = rebased.diarization_seg_model;
-        effective_base.diarization_emb_model = rebased.diarization_emb_model;
     }
 
     render_custom(&mut screen, &steps, "Checking PATH & installation...");
@@ -825,67 +1067,8 @@ fn run_custom_setup(
     steps[1].state = StepState::Done;
 
     steps[2].state = StepState::Active;
-    let panel = custom_setup_panel(gpu, &steps, "Choose local Ollama or cloud API.");
-    let provider_items = vec![
-        "Ollama (local, offline on your GPU)".to_string(),
-        "DeepSeek API (OpenAI-compatible, cloud)".to_string(),
-        "OpenAI / Groq / OpenRouter / Custom API".to_string(),
-    ];
-    let provider_default = match base.llm_provider {
-        LlmProvider::Ollama => 0,
-        LlmProvider::OpenaiCompatible if base.llm_base_url.contains("deepseek") => 1,
-        LlmProvider::OpenaiCompatible => 2,
-    };
-    let Some(provider_choice) = prompt_select(
-        &mut screen,
-        &panel,
-        "LLM provider for summaries",
-        &provider_items,
-        provider_default,
-    )?
-    else {
-        return Ok(None);
-    };
-
-    let llm_panel = custom_setup_panel(gpu, &steps, "Configuring LLM provider...");
-    let llm_opt = match provider_choice {
-        0 => configure_ollama(&effective_base, gpu, &mut screen, &llm_panel)?,
-        1 => configure_openai_compat(
-            DEFAULT_DEEPSEEK_URL,
-            DEFAULT_DEEPSEEK_MODEL,
-            "DEEPSEEK_API_KEY",
-            effective_base.llm_api_key.as_deref(),
-            &effective_base.ollama_bin,
-            &mut screen,
-            &llm_panel,
-        )?,
-        _ => {
-            let default_url = if effective_base.llm_provider == LlmProvider::OpenaiCompatible {
-                effective_base.llm_base_url.as_str()
-            } else {
-                "https://api.openai.com/v1"
-            };
-            let default_model = if effective_base.llm_provider == LlmProvider::OpenaiCompatible {
-                effective_base.llm_model.as_str()
-            } else {
-                "gpt-4o-mini"
-            };
-            let default_env = effective_base
-                .llm_api_key_env
-                .as_deref()
-                .unwrap_or("OPENAI_API_KEY");
-            configure_openai_compat(
-                default_url,
-                default_model,
-                default_env,
-                effective_base.llm_api_key.as_deref(),
-                &effective_base.ollama_bin,
-                &mut screen,
-                &llm_panel,
-            )?
-        }
-    };
-    let Some(llm) = llm_opt else {
+    let llm_panel = custom_setup_panel(gpu, &steps, "Choose local Ollama or cloud API.");
+    let Some(llm) = prompt_llm_choice(&effective_base, gpu, &mut screen, &llm_panel)? else {
         return Ok(None);
     };
     steps[2].state = StepState::Done;
@@ -920,40 +1103,6 @@ fn run_custom_setup(
     else {
         return Ok(None);
     };
-
-    let diarize_panel = custom_setup_panel(
-        gpu,
-        &steps,
-        "Optional: separate remote speakers in group calls (~62 MB ONNX).",
-    );
-    let Some(diarization_enabled) = prompt_confirm(
-        &mut screen,
-        &diarize_panel,
-        "Enable local speaker diarization on call audio?",
-        base.diarization_enabled,
-    )?
-    else {
-        return Ok(None);
-    };
-
-    let (diarization_bin, diarization_seg_model, diarization_emb_model) = if diarization_enabled {
-        render_custom(
-            &mut screen,
-            &steps,
-            "Downloading ONNX diarization runtime & models (~62 MB)...",
-        );
-        ensure_diarization_tools(
-            &effective_base.diarization_bin,
-            &effective_base.diarization_seg_model,
-            &effective_base.diarization_emb_model,
-        )?
-    } else {
-        (
-            effective_base.diarization_bin.clone(),
-            effective_base.diarization_seg_model.clone(),
-            effective_base.diarization_emb_model.clone(),
-        )
-    };
     steps[3].state = StepState::Done;
 
     Ok(Some(Config {
@@ -972,11 +1121,6 @@ fn run_custom_setup(
         llm_api_key: llm.api_key,
         summary_language: summary_language.trim().to_string(),
         speaker_name: speaker_name.trim().to_string(),
-        diarization_enabled,
-        diarization_bin,
-        diarization_seg_model,
-        diarization_emb_model,
-        diarization_threshold: effective_base.diarization_threshold,
     }))
 }
 
@@ -1426,27 +1570,10 @@ mod tests {
             cfg.whisper_vad_model,
             Some(custom_root.join("models").join(DEFAULT_WHISPER_VAD_MODEL))
         );
-        assert!(!cfg.diarization_enabled);
-        assert_eq!(
-            cfg.diarization_bin,
-            custom_root.join("diarization").join(DIARIZATION_BIN_NAME)
-        );
-        assert_eq!(
-            cfg.diarization_seg_model,
-            custom_root
-                .join("models")
-                .join(DEFAULT_DIARIZATION_SEG_MODEL)
-        );
-        assert_eq!(
-            cfg.diarization_emb_model,
-            custom_root
-                .join("models")
-                .join(DEFAULT_DIARIZATION_EMB_MODEL)
-        );
     }
 
     #[test]
-    fn loads_legacy_config_without_diarization_fields_using_safe_defaults() {
+    fn loads_legacy_config_with_removed_diarization_fields_cleanly() {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
         let legacy_toml = r#"
@@ -1458,7 +1585,10 @@ ffmpeg_bin = "D:\\tools\\ffmpeg.exe"
 llm_base_url = "http://127.0.0.1:11434"
 llm_model = "qwen2.5:7b"
 summary_language = "pt-BR"
-speaker_name = "Rafael"
+speaker_name = "Alice"
+diarization_enabled = true
+diarization_threshold = 0.9
+diarization_threads = 6
 "#;
         fs::write(&path, legacy_toml).expect("write legacy config");
 
@@ -1466,7 +1596,7 @@ speaker_name = "Rafael"
             .expect("load legacy")
             .expect("config present");
 
-        assert!(!loaded.diarization_enabled);
-        assert!((loaded.diarization_threshold - DEFAULT_DIARIZATION_THRESHOLD).abs() < 1e-6);
+        assert_eq!(loaded.speaker_name, "Alice");
+        assert_eq!(loaded.llm_model, "qwen2.5:7b");
     }
 }

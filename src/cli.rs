@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
     version,
     about = "Record calls locally, transcribe with Whisper, and synthesize Obsidian Markdown via Ollama",
     long_about = None,
-    after_help = "Examples:\n  thoth ui                     Open the interactive Control Center (record, process, status, config)\n  thoth start                  Start a background recording (mic + system audio)\n  thoth start api-alignment    Start a named recording\n  thoth status                 Show active recording and pending queue\n  thoth stop                   Stop the active recording cleanly\n  thoth process                Transcribe and summarize all pending recordings\n  thoth process --last         Process only the most recent recording\n  thoth process --last 2       Process the 2 most recent recordings\n  thoth import call.m4a        Import an external audio file (.m4a, .mp3, .ogg, .wav, ...)\n  thoth import memo.m4a --solo Import a solo voice note (attributed to your speaker name)\n  thoth reprocess              Re-summarize existing notes (or --full to re-run Whisper & Diarize)\n  thoth config                 Re-run interactive setup (vault, models, language)\n  thoth update                 Check GitHub Releases and update thoth in place\n  thoth uninstall              Interactive uninstaller (tools, config, PATH, and optional vault)"
+    after_help = "Examples:\n  thoth ui                     Open the interactive Control Center (record, process, status, config)\n  thoth start                  Start a background recording (mic + system audio)\n  thoth start api-alignment    Start a named recording\n  thoth status                 Show active recording and pending queue\n  thoth stop                   Stop the active recording cleanly\n  thoth process                Transcribe and summarize all pending recordings\n  thoth process --last         Process only the most recent recording\n  thoth process --last 2       Process the 2 most recent recordings\n  thoth import call.m4a        Import an external audio file (.m4a, .mp3, .ogg, .wav, ...)\n  thoth import memo.m4a --solo Import a solo voice note (attributed to your speaker name)\n  thoth reprocess              Re-summarize existing notes (or --full to re-run Whisper)\n  thoth config                 Configure LLM, Whisper, vault, or re-run full setup\n  thoth update                 Check GitHub Releases and update thoth in place\n  thoth uninstall              Interactive uninstaller (tools, config, PATH, and optional vault)"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -69,7 +69,7 @@ pub enum Command {
         #[arg(long)]
         name: Option<String>,
 
-        /// Treat as a solo voice note (attributes speech to your speaker name and skips diarization)
+        /// Treat as a solo voice note (attributes speech to your speaker name)
         #[arg(long)]
         solo: bool,
 
@@ -80,7 +80,7 @@ pub enum Command {
 
     /// Re-summarize existing vault notes or reprocess from archived .ogg audio
     Reprocess {
-        /// Re-run Whisper + ONNX Diarization + LLM from archived .audio/*.ogg files
+        /// Re-run Whisper + LLM from archived .audio/*.ogg files
         #[arg(long)]
         full: bool,
 

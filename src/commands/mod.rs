@@ -12,7 +12,7 @@ use anyhow::Result;
 use clap::CommandFactory;
 
 use crate::cli::{Cli, Command};
-use crate::config::{Config, run_setup_wizard};
+use crate::config::{Config, run_config_editor, run_setup_wizard};
 use crate::ui::{PanelLine, PinnedScreen};
 
 #[derive(Debug, Default)]
@@ -140,10 +140,13 @@ fn run_no_subcommand(own_console: bool) -> Result<RunOutcome> {
 fn run_config_command(screen: &mut PinnedScreen) -> Result<()> {
     let path = Config::default_config_path()?;
     let existing = Config::load(&path)?;
-    if let Some(updated) = run_setup_wizard(existing.as_ref(), Some(screen))? {
-        updated.save(&path)?;
-        screen.render_panel(&quick_start_panel("✓ Configuration saved!", &path));
-    } else {
+    let is_first_time = existing.is_none();
+    if let Some(updated) = run_config_editor(existing.as_ref(), Some(&path), Some(screen))? {
+        if is_first_time {
+            updated.save(&path)?;
+            screen.render_panel(&quick_start_panel("✓ Configuration saved!", &path));
+        }
+    } else if is_first_time {
         screen.render_panel(&[PanelLine::dim("Setup cancelled. Nothing was modified.")]);
     }
     Ok(())
