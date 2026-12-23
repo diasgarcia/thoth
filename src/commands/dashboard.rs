@@ -16,7 +16,7 @@ use crate::commands::uninstall::{self, format_bytes};
 use crate::commands::update::{
     current_version_tag, run_update_interactive, spawn_background_update_check,
 };
-use crate::config::{Config, LlmProvider, run_setup_wizard};
+use crate::config::{Config, LlmProvider, run_config_editor};
 use crate::platform;
 use crate::ui::{PanelLine, PinnedScreen, SelectOption, SelectOutcome, StepItem, StepState};
 use crate::vault::index::VaultIndex;
@@ -139,7 +139,6 @@ pub fn run_dashboard(initial_cfg: Config, own_console: bool) -> Result<Dashboard
                         deferred_cleanup_paths: uninstall_outcome.deferred_cleanup_paths,
                     });
                 }
-                screen.wait_enter_to_continue("Press Enter to return to menu...");
                 Ok(())
             }
             MainMenuAction::Exit => return Ok(DashboardOutcome::default()),
@@ -325,14 +324,6 @@ fn build_main_menu_preview(
                 "Whisper : {}",
                 file_name_or_full(&cfg.whisper_model)
             )),
-            PanelLine::normal(format!(
-                "Diarize : {}",
-                if cfg.diarization_enabled {
-                    "Enabled (meeting mode)"
-                } else {
-                    "Disabled"
-                }
-            )),
             PanelLine::normal(format!("LLM     : {}", cfg.llm_model)),
             PanelLine::empty(),
             PanelLine::dim("Import phone voice notes or recorded meetings."),
@@ -388,14 +379,6 @@ fn build_main_menu_preview(
                 provider_label(cfg.llm_provider)
             )));
             lines.push(PanelLine::normal(format!(
-                "Diarize : {}",
-                if cfg.diarization_enabled {
-                    "Enabled (ONNX)"
-                } else {
-                    "Disabled"
-                }
-            )));
-            lines.push(PanelLine::normal(format!(
                 "Vault   : {}",
                 cfg.vault_dir.display()
             )));
@@ -412,19 +395,11 @@ fn build_main_menu_preview(
             )),
             PanelLine::normal(format!("LLM     : {}", cfg.llm_model)),
             PanelLine::normal(format!(
-                "Diarize : {}",
-                if cfg.diarization_enabled {
-                    "Enabled (ONNX)"
-                } else {
-                    "Disabled"
-                }
-            )),
-            PanelLine::normal(format!(
                 "Langs   : {} -> {}",
                 cfg.whisper_language, cfg.summary_language
             )),
             PanelLine::empty(),
-            PanelLine::dim("Change vault, models, API provider, diarization, or language."),
+            PanelLine::dim("Change vault, models, API provider, or language."),
         ],
         MainMenuAction::Uninstall => vec![
             PanelLine::red("Interactive Uninstaller"),
@@ -549,12 +524,62 @@ fn run_live_recording_screen(
                         PanelLine::dim("Saved in .queue/ — process whenever you want."),
                     ],
                 ),
+                SelectOption::new(
+                    "Discard recording (delete audio)",
+                    vec![
+                        PanelLine::red("Discard this recording"),
+                        PanelLine::empty(),
+                        PanelLine::normal(format!("Session  : {stopped_name}")),
+                        PanelLine::normal(format!("Duration : {}", format_duration(elapsed))),
+                        PanelLine::empty(),
+                        PanelLine::dim("Permanently deletes raw WAV tracks from .queue/."),
+                    ],
+                ),
             ];
 
-            if screen.select_with_preview_cancellable("Next step", &post_options, 0)? == Some(0) {
-                let pending = list_pending_sessions(&cfg.vault_dir)?;
-                if let Some(target) = pending.into_iter().find(|s| s.meta.id == stopped_name) {
-                    process_sessions_interactive(cfg, screen, vec![target])?;
+            loop {
+                match screen.select_with_preview_cancellable("Next step", &post_options, 0)? {
+                    Some(0) => {
+                        let pending = list_pending_sessions(&cfg.vault_dir)?;
+                        if let Some(target) =
+                            pending.into_iter().find(|s| s.meta.id == stopped_name)
+                        {
+                            process_sessions_interactive(cfg, screen, vec![target])?;
+                        }
+                        break;
+                    }
+                    Some(2) => {
+                        let confirm_panel = [
+                            PanelLine::red("Confirm recording discard"),
+                            PanelLine::empty(),
+                            PanelLine::normal(format!("Session  : {stopped_name}")),
+                            PanelLine::normal(format!("Duration : {}", format_duration(elapsed))),
+                            PanelLine::empty(),
+                            PanelLine::dim("This removes the queued WAV files permanently."),
+                        ];
+                        if screen.confirm_cancellable(
+                            "Permanently delete this recording?",
+                            &confirm_panel,
+                            false,
+                        )? == Some(true)
+                        {
+                            let pending = list_pending_sessions(&cfg.vault_dir)?;
+                            if let Some(target) =
+                                pending.into_iter().find(|s| s.meta.id == stopped_name)
+                            {
+                                delete_queued_sessions(&[target])?;
+                            }
+                            screen.render_panel(&[
+                                PanelLine::green("✓ Recording discarded"),
+                                PanelLine::empty(),
+                                PanelLine::dim(format!("Removed {stopped_name} from queue.")),
+                            ]);
+                            screen
+                                .wait_enter_to_continue("Press Enter or Esc to return to menu...");
+                            break;
+                        }
+                    }
+                    _ => break,
                 }
             }
             Ok(())
@@ -566,39 +591,167 @@ fn run_live_recording_screen(
 fn handle_process_queue(cfg: &Config, screen: &mut PinnedScreen) -> Result<()> {
     screen.set_subtitle("Process Queue");
     ensure_vault_layout(&cfg.vault_dir)?;
-    let pending = list_pending_sessions(&cfg.vault_dir)?;
 
-    if pending.is_empty() {
-        screen.render_panel(&[
-            PanelLine::bold("Queue is empty"),
-            PanelLine::empty(),
-            PanelLine::dim("No pending recordings found in .queue/."),
-            PanelLine::dim("Start and stop a recording first."),
-        ]);
-        screen.wait_enter_to_continue("Press Enter to return to menu...");
-        return Ok(());
+    loop {
+        let pending = list_pending_sessions(&cfg.vault_dir)?;
+
+        if pending.is_empty() {
+            screen.render_panel(&[
+                PanelLine::bold("Queue is empty"),
+                PanelLine::empty(),
+                PanelLine::dim("No pending recordings found in .queue/."),
+                PanelLine::dim("Start and stop a recording first."),
+            ]);
+            screen.wait_enter_to_continue("Press Enter to return to menu...");
+            return Ok(());
+        }
+
+        let (options, actions) = build_queue_picker(cfg, &pending);
+        let Some(pick) =
+            screen.select_with_preview_cancellable("Choose what to process", &options, 0)?
+        else {
+            return Ok(());
+        };
+
+        match &actions[pick] {
+            QueueAction::All => return process_sessions_interactive(cfg, screen, pending),
+            QueueAction::Single(idx) => {
+                return process_sessions_interactive(cfg, screen, vec![pending[*idx].clone()]);
+            }
+            QueueAction::Delete => {
+                handle_delete_pending_recordings(screen, &pending)?;
+            }
+            QueueAction::Back => return Ok(()),
+        }
     }
+}
 
-    let (options, actions) = build_queue_picker(cfg, &pending);
-    let Some(pick) =
-        screen.select_with_preview_cancellable("Choose what to process", &options, 0)?
+fn handle_delete_pending_recordings(
+    screen: &mut PinnedScreen,
+    pending: &[QueuedSession],
+) -> Result<()> {
+    let newest_first: Vec<QueuedSession> = pending.iter().rev().cloned().collect();
+    let labels: Vec<String> = newest_first
+        .iter()
+        .map(|s| {
+            let dur = format_duration(session_duration_secs(s));
+            let size = format_bytes(session_audio_bytes(&s.dir));
+            format!("{} ({dur}, {size})", s.meta.id)
+        })
+        .collect();
+
+    let Some(picked_indices) = screen.multi_select_with_live_panel(
+        "Select recordings to delete",
+        &labels,
+        |hovered, checked| {
+            let count = checked.iter().filter(|&&c| c).count();
+            let mut lines = vec![
+                PanelLine::red("Delete pending recordings"),
+                PanelLine::cyan(if count == 0 {
+                    format!("Selected: current item (of {})", newest_first.len())
+                } else {
+                    format!("Selected: {count} / {} recording(s)", newest_first.len())
+                }),
+                PanelLine::empty(),
+            ];
+            let max_list = 9usize;
+            let total = newest_first.len();
+            let start = if total <= max_list || hovered < max_list / 2 {
+                0
+            } else {
+                (hovered - max_list / 2).min(total - max_list)
+            };
+            let end = (start + max_list).min(total);
+            for i in start..end {
+                let mark = if checked[i] { "[x]" } else { "[ ]" };
+                let ptr = if i == hovered { "❯" } else { " " };
+                let text = format!("{ptr} {mark} {}", labels[i]);
+                if i == hovered {
+                    lines.push(PanelLine::cyan(text));
+                } else if checked[i] {
+                    lines.push(PanelLine::red(text));
+                } else {
+                    lines.push(PanelLine::normal(text));
+                }
+            }
+            lines.push(PanelLine::empty());
+            lines.push(PanelLine::dim(
+                "Only deletes raw WAVs in .queue/ (processed notes stay safe).",
+            ));
+            lines
+        },
+    )?
     else {
         return Ok(());
     };
 
-    let selected = match &actions[pick] {
-        QueueAction::All => pending,
-        QueueAction::Single(idx) => vec![pending[*idx].clone()],
-        QueueAction::Back => return Ok(()),
-    };
+    if picked_indices.is_empty() {
+        return Ok(());
+    }
 
-    process_sessions_interactive(cfg, screen, selected)
+    let targets: Vec<QueuedSession> = picked_indices
+        .into_iter()
+        .filter_map(|i| newest_first.get(i).cloned())
+        .collect();
+    let total_bytes: u64 = targets.iter().map(|s| session_audio_bytes(&s.dir)).sum();
+
+    let mut confirm_panel = vec![
+        PanelLine::red(format!(
+            "Confirm deletion of {} recording(s)",
+            targets.len()
+        )),
+        PanelLine::normal(format!("Audio size : {}", format_bytes(total_bytes))),
+        PanelLine::empty(),
+    ];
+    for s in targets.iter().take(5) {
+        confirm_panel.push(PanelLine::normal(format!("  • {}", s.meta.id)));
+    }
+    if targets.len() > 5 {
+        confirm_panel.push(PanelLine::dim(format!(
+            "  … and {} more",
+            targets.len() - 5
+        )));
+    }
+    confirm_panel.push(PanelLine::empty());
+    confirm_panel.push(PanelLine::dim(
+        "Raw WAV files in .queue/ will be deleted permanently.",
+    ));
+
+    if screen.confirm_cancellable(
+        &format!("Permanently delete {} pending recording(s)?", targets.len()),
+        &confirm_panel,
+        false,
+    )? != Some(true)
+    {
+        return Ok(());
+    }
+
+    let deleted = delete_queued_sessions(&targets)?;
+    screen.render_panel(&[
+        PanelLine::green(format!("✓ Deleted {deleted} pending recording(s)")),
+        PanelLine::empty(),
+        PanelLine::dim(format!("Freed {} from .queue/.", format_bytes(total_bytes))),
+    ]);
+    screen.wait_enter_to_continue("Press Enter or Esc to continue...");
+    Ok(())
+}
+
+pub fn delete_queued_sessions(sessions: &[QueuedSession]) -> Result<usize> {
+    let mut removed = 0usize;
+    for session in sessions {
+        if session.dir.exists() {
+            fs::remove_dir_all(&session.dir)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum QueueAction {
     All,
     Single(usize),
+    Delete,
     Back,
 }
 
@@ -665,6 +818,17 @@ fn build_queue_picker(
         ));
         actions.push(QueueAction::Single(idx));
     }
+
+    options.push(SelectOption::new(
+        "Delete pending recording(s)...",
+        vec![
+            PanelLine::red("Delete pending recording(s)"),
+            PanelLine::empty(),
+            PanelLine::dim("Select one or more accidental recordings in .queue/"),
+            PanelLine::dim("to permanently remove without processing them."),
+        ],
+    ));
+    actions.push(QueueAction::Delete);
 
     options.push(SelectOption::new(
         "← Back to main menu",
@@ -941,14 +1105,6 @@ fn handle_status_screen(cfg: &Config, screen: &mut PinnedScreen) -> Result<()> {
             cfg.llm_model,
             provider_label(cfg.llm_provider)
         )));
-        lines.push(PanelLine::normal(format!(
-            "Diarize : {}",
-            if cfg.diarization_enabled {
-                "Enabled (ONNX)"
-            } else {
-                "Disabled"
-            }
-        )));
         if !snap.pending.is_empty() {
             lines.push(PanelLine::empty());
             for s in snap.pending.iter().rev().take(3) {
@@ -971,17 +1127,10 @@ fn handle_status_screen(cfg: &Config, screen: &mut PinnedScreen) -> Result<()> {
 }
 
 fn handle_config_screen(cfg: &mut Config, screen: &mut PinnedScreen) -> Result<()> {
-    screen.set_subtitle("Interactive Setup & Installer");
+    screen.set_subtitle("Configuration");
     let path = Config::default_config_path()?;
-    if let Some(updated) = run_setup_wizard(Some(cfg), Some(screen))? {
-        updated.save(&path)?;
+    if let Some(updated) = run_config_editor(Some(cfg), Some(&path), Some(screen))? {
         *cfg = updated;
-        screen.render_panel(&[
-            PanelLine::green("✓ Configuration updated!"),
-            PanelLine::empty(),
-            PanelLine::dim(format!("Saved to {}", path.display())),
-        ]);
-        screen.wait_enter_to_continue("Press Enter to return to menu...");
     }
     Ok(())
 }
@@ -1118,7 +1267,11 @@ mod tests {
 
         assert_eq!(
             single_actions,
-            vec![QueueAction::Single(0), QueueAction::Back]
+            vec![
+                QueueAction::Single(0),
+                QueueAction::Delete,
+                QueueAction::Back,
+            ]
         );
         assert_eq!(
             multi_actions,
@@ -1126,8 +1279,36 @@ mod tests {
                 QueueAction::All,
                 QueueAction::Single(1),
                 QueueAction::Single(0),
+                QueueAction::Delete,
                 QueueAction::Back,
             ]
         );
+    }
+
+    #[test]
+    fn deletes_selected_queued_sessions_leaving_others_intact() {
+        let dir = tempdir().expect("tempdir");
+        let keep_dir = dir.path().join("rec-keep");
+        let drop_dir = dir.path().join("rec-drop");
+        fs::create_dir_all(&keep_dir).expect("mkdir keep");
+        fs::create_dir_all(&drop_dir).expect("mkdir drop");
+        fs::write(drop_dir.join(MIC_WAV_NAME), b"wav").expect("write wav");
+        let start = Local.with_ymd_and_hms(2026, 12, 19, 10, 0, 0).unwrap();
+        let target = QueuedSession {
+            dir: drop_dir.clone(),
+            meta: SessionMeta {
+                id: "rec-drop".to_string(),
+                started_at: start,
+                ended_at: None,
+                name: None,
+                status: SessionStatus::Pending,
+            },
+        };
+
+        let removed = delete_queued_sessions(&[target]).expect("delete queued");
+
+        assert_eq!(removed, 1);
+        assert!(!drop_dir.exists());
+        assert!(keep_dir.exists());
     }
 }

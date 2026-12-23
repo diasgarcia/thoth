@@ -9,8 +9,15 @@ use anyhow::{Context, Result, bail};
 use indicatif::{ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
 
-use crate::llm::{Summarizer, SummaryOutput, SummaryRequest, build_prompt, parse_summary_json};
+use crate::llm::{
+    OLLAMA_CHUNK_CHARS, OLLAMA_MAX_SINGLE_PASS_CHARS, Summarizer, SummaryOutput, SummaryRequest,
+    parse_summary_json, summarize_with_chunking,
+};
 use crate::platform;
+
+const OLLAMA_FINAL_NUM_PREDICT: u32 = 3_072;
+const OLLAMA_CHUNK_NUM_PREDICT: u32 = 1_024;
+const OLLAMA_REPEAT_PENALTY: f32 = 1.1;
 
 pub struct OllamaClient {
     base_url: String,
@@ -36,7 +43,8 @@ impl Drop for OllamaClient {
 struct GenerateBody<'a> {
     model: &'a str,
     prompt: &'a str,
-    format: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<&'a str>,
     stream: bool,
     options: GenerateOptions,
 }
@@ -45,6 +53,8 @@ struct GenerateBody<'a> {
 struct GenerateOptions {
     temperature: f32,
     num_ctx: u32,
+    num_predict: u32,
+    repeat_penalty: f32,
 }
 
 #[derive(Deserialize)]
@@ -59,14 +69,13 @@ struct StreamChunk {
     eval_duration: Option<u64>,
 }
 
-// Keep KV cache compact on 6 GB GPUs by sizing context to the prompt plus summary headroom.
+// Keep KV cache compact on 6 GB GPUs (RTX 3050 etc.) by capping context at 8192
+// while relying on Map-Reduce chunking for longer transcripts.
 pub fn choose_num_ctx(prompt_chars: usize) -> u32 {
-    let estimated_tokens = (prompt_chars / 3) + 1_500;
+    let estimated_tokens = (prompt_chars / 3) + 2_048;
     match estimated_tokens {
         0..=4_096 => 4_096,
-        4_097..=8_192 => 8_192,
-        8_193..=12_288 => 12_288,
-        _ => 16_384,
+        _ => 8_192,
     }
 }
 
@@ -272,26 +281,32 @@ fn new_spinner(message: &str) -> ProgressBar {
     pb
 }
 
-impl Summarizer for OllamaClient {
-    fn summarize(&self, req: &SummaryRequest<'_>) -> Result<SummaryOutput> {
-        self.ensure_running()?;
-        let prompt = build_prompt(req);
+impl OllamaClient {
+    fn generate_streaming(
+        &self,
+        prompt: &str,
+        json_mode: bool,
+        num_predict: u32,
+        stage_label: &str,
+    ) -> Result<String> {
         let num_ctx = choose_num_ctx(prompt.len());
         let url = format!("{}/api/generate", self.base_url);
         let body = GenerateBody {
             model: &self.model,
-            prompt: &prompt,
-            format: "json",
+            prompt,
+            format: json_mode.then_some("json"),
             stream: true,
             options: GenerateOptions {
                 temperature: 0.2,
                 num_ctx,
+                num_predict,
+                repeat_penalty: OLLAMA_REPEAT_PENALTY,
             },
         };
 
         let started = Instant::now();
         let spinner = new_spinner(&format!(
-            "Summarizing with {} (loading model, ctx {num_ctx})...",
+            "{stage_label} with {} (loading model, ctx {num_ctx})...",
             self.model
         ));
 
@@ -348,12 +363,12 @@ impl Summarizer for OllamaClient {
                 if gen_secs >= 0.2 {
                     let tps = streamed_tokens as f64 / gen_secs;
                     spinner.set_message(format!(
-                        "Summarizing with {} · {streamed_tokens} tokens ({tps:.1} tok/s)",
+                        "{stage_label} with {} · {streamed_tokens} tokens ({tps:.1} tok/s)",
                         self.model
                     ));
                 } else {
                     spinner.set_message(format!(
-                        "Summarizing with {} · {streamed_tokens} tokens",
+                        "{stage_label} with {} · {streamed_tokens} tokens",
                         self.model
                     ));
                 }
@@ -377,12 +392,40 @@ impl Summarizer for OllamaClient {
             _ => String::new(),
         };
         println!(
-            "  ✓ Summarized with {} ({tokens} tokens{tps_str}) in {:.1}s",
+            "  ✓ {stage_label} with {} ({tokens} tokens{tps_str}) in {:.1}s",
             self.model,
             started.elapsed().as_secs_f64()
         );
 
-        parse_summary_json(&full_response)
+        Ok(full_response)
+    }
+}
+
+impl Summarizer for OllamaClient {
+    fn summarize(&self, req: &SummaryRequest<'_>) -> Result<SummaryOutput> {
+        self.ensure_running()?;
+        summarize_with_chunking(
+            req,
+            OLLAMA_MAX_SINGLE_PASS_CHARS,
+            OLLAMA_CHUNK_CHARS,
+            |idx, total, chunk_prompt| {
+                self.generate_streaming(
+                    chunk_prompt,
+                    false,
+                    OLLAMA_CHUNK_NUM_PREDICT,
+                    &format!("Summarizing part {idx}/{total}"),
+                )
+            },
+            |final_prompt| {
+                let raw = self.generate_streaming(
+                    final_prompt,
+                    true,
+                    OLLAMA_FINAL_NUM_PREDICT,
+                    "Summarized",
+                )?;
+                parse_summary_json(&raw)
+            },
+        )
     }
 }
 
@@ -408,16 +451,14 @@ mod tests {
     }
 
     #[test]
-    fn scales_context_window_to_prompt_size() {
+    fn scales_context_window_within_vram_budget() {
         let short_ctx = choose_num_ctx(3_000);
-        let medium_ctx = choose_num_ctx(15_000);
-        let long_ctx = choose_num_ctx(30_000);
-        let huge_ctx = choose_num_ctx(60_000);
+        let medium_ctx = choose_num_ctx(10_000);
+        let capped_ctx = choose_num_ctx(30_000);
 
         assert_eq!(short_ctx, 4_096);
         assert_eq!(medium_ctx, 8_192);
-        assert_eq!(long_ctx, 12_288);
-        assert_eq!(huge_ctx, 16_384);
+        assert_eq!(capped_ctx, 8_192);
     }
 
     #[test]

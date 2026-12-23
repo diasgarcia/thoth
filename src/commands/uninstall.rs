@@ -106,14 +106,10 @@ pub fn run_uninstall(screen: &mut PinnedScreen) -> Result<UninstallOutcome> {
     screen.render_panel(&inventory_panel_lines(&inventory));
 
     let Some(plan) = prompt_uninstall_plan(&inventory, screen)? else {
-        screen.render_panel(&[PanelLine::dim("Uninstall cancelled. Nothing was modified.")]);
         return Ok(UninstallOutcome::default());
     };
 
     if plan.is_empty() {
-        screen.render_panel(&[PanelLine::dim(
-            "Nothing selected to remove. Uninstall cancelled.",
-        )]);
         return Ok(UninstallOutcome::default());
     }
 
@@ -125,7 +121,6 @@ pub fn run_uninstall(screen: &mut PinnedScreen) -> Result<UninstallOutcome> {
     let proceed =
         screen.select_with_preview_cancellable("Confirm uninstall", &confirm_options, 0)?;
     if proceed != Some(1) {
-        screen.render_panel(&[PanelLine::dim("Uninstall cancelled. Nothing was modified.")]);
         return Ok(UninstallOutcome::default());
     }
 

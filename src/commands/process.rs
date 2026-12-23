@@ -10,7 +10,6 @@ use indicatif::{ProgressBar, ProgressStyle};
 use crate::audio::{MIC_WAV_NAME, MIN_NONEMPTY_WAV_BYTES, SYSTEM_WAV_NAME, compress_wav_to_ogg};
 use crate::config::Config;
 use crate::llm::{Summarizer, SummaryRequest};
-use crate::transcribe::diarize::{Diarizer, SherpaDiarizer, assign_speakers_to_segments};
 use crate::transcribe::whisper::WhisperCliTranscriber;
 use crate::transcribe::{
     Segment, Transcriber, merge_segments, render_plain_transcript, render_raw_markdown,
@@ -34,7 +33,6 @@ pub enum AudioDisposition {
 #[derive(Debug, Clone, Copy)]
 pub struct ProcessingTimings {
     pub whisper: Duration,
-    pub diarization: Duration,
     pub llm: Duration,
     pub total: Duration,
 }
@@ -56,18 +54,6 @@ pub fn build_transcriber(cfg: &Config) -> WhisperCliTranscriber {
         cfg.whisper_vad_model.clone(),
         cfg.whisper_language.clone(),
     )
-}
-
-pub fn build_diarizer(cfg: &Config) -> Option<SherpaDiarizer> {
-    if !cfg.diarization_enabled {
-        return None;
-    }
-    Some(SherpaDiarizer {
-        bin: cfg.diarization_bin.clone(),
-        seg_model: cfg.diarization_seg_model.clone(),
-        emb_model: cfg.diarization_emb_model.clone(),
-        threshold: cfg.diarization_threshold,
-    })
 }
 
 pub fn run_process(
@@ -112,22 +98,12 @@ pub fn run_process(
 
         println!("  Raw:     {}", result.raw_path.display());
         println!("  Summary: {}", result.summary_path.display());
-        if result.timings.diarization > Duration::ZERO {
-            println!(
-                "  Timing:  {:.1}s total (Whisper {:.1}s · Diarize {:.1}s · LLM {:.1}s)",
-                result.timings.total.as_secs_f64(),
-                result.timings.whisper.as_secs_f64(),
-                result.timings.diarization.as_secs_f64(),
-                result.timings.llm.as_secs_f64(),
-            );
-        } else {
-            println!(
-                "  Timing:  {:.1}s total (Whisper {:.1}s · LLM {:.1}s)",
-                result.timings.total.as_secs_f64(),
-                result.timings.whisper.as_secs_f64(),
-                result.timings.llm.as_secs_f64(),
-            );
-        }
+        println!(
+            "  Timing:  {:.1}s total (Whisper {:.1}s · LLM {:.1}s)",
+            result.timings.total.as_secs_f64(),
+            result.timings.whisper.as_secs_f64(),
+            result.timings.llm.as_secs_f64(),
+        );
 
         handle_audio_after_process(cfg, &session, &result.slug, disposition)?;
     }
@@ -143,52 +119,14 @@ pub fn process_single_session(
     summarizer: &dyn Summarizer,
     index: &mut VaultIndex,
 ) -> Result<ProcessedSession> {
-    let diarizer = build_diarizer(cfg);
-    process_single_session_with_diarizer(
-        cfg,
-        session,
-        transcriber,
-        diarizer.as_ref().map(|d| d as &dyn Diarizer),
-        summarizer,
-        index,
-    )
-}
-
-pub fn process_single_session_with_diarizer(
-    cfg: &Config,
-    session: &QueuedSession,
-    transcriber: &dyn Transcriber,
-    diarizer: Option<&dyn Diarizer>,
-    summarizer: &dyn Summarizer,
-    index: &mut VaultIndex,
-) -> Result<ProcessedSession> {
     let total_start = Instant::now();
     let mic_wav = session.dir.join(MIC_WAV_NAME);
     let sys_wav = session.dir.join(SYSTEM_WAV_NAME);
 
     let whisper_start = Instant::now();
     let mic_segments = transcriber.transcribe(&mic_wav, &cfg.speaker_name)?;
-    let mut sys_segments = transcriber.transcribe(&sys_wav, "Call")?;
+    let sys_segments = transcriber.transcribe(&sys_wav, "Call")?;
     let whisper_elapsed = whisper_start.elapsed();
-
-    let diarization_elapsed = if let Some(diarizer) = diarizer
-        && !sys_segments.is_empty()
-        && sys_wav.is_file()
-    {
-        let diarize_start = Instant::now();
-        match diarizer.diarize(&sys_wav) {
-            Ok(turns) => {
-                sys_segments = assign_speakers_to_segments(sys_segments, &turns, "Call");
-                diarize_start.elapsed()
-            }
-            Err(err) => {
-                eprintln!("  ⚠ Speaker diarization skipped: {err:#}");
-                Duration::ZERO
-            }
-        }
-    } else {
-        Duration::ZERO
-    };
 
     let merged = merge_segments(mic_segments, sys_segments);
     let duration_secs = session
@@ -206,7 +144,6 @@ pub fn process_single_session_with_diarizer(
             fallback_session_id: &session.meta.id,
             segments: &merged,
             whisper_elapsed,
-            diarization_elapsed,
             total_start,
         },
         summarizer,
@@ -221,7 +158,6 @@ pub struct SessionOutputInput<'a> {
     pub fallback_session_id: &'a str,
     pub segments: &'a [Segment],
     pub whisper_elapsed: Duration,
-    pub diarization_elapsed: Duration,
     pub total_start: Instant,
 }
 
@@ -243,6 +179,7 @@ pub fn synthesize_and_write_session(
         } else {
             &plain_transcript
         },
+        owner_name: &cfg.speaker_name,
         user_title_hint: input.user_title_hint,
         summary_language: &cfg.summary_language,
         existing_tags: &index.tags,
@@ -278,6 +215,7 @@ pub fn synthesize_and_write_session(
         input.duration_secs,
         &summary,
         &valid_related,
+        &cfg.summary_language,
     );
     let summary_path = output_dir.join(format!("{note_stem}.md"));
     fs::write(&summary_path, summary_md)?;
@@ -307,7 +245,6 @@ pub fn synthesize_and_write_session(
         slug,
         timings: ProcessingTimings {
             whisper: input.whisper_elapsed,
-            diarization: input.diarization_elapsed,
             llm: llm_elapsed,
             total: input.total_start.elapsed(),
         },

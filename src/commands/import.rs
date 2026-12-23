@@ -12,13 +12,12 @@ use crate::audio::{
     read_wav_duration_secs, resolve_ffmpeg_bin,
 };
 use crate::commands::process::{
-    ProcessedSession, SessionOutputInput, archive_single_wav_track, build_diarizer,
-    build_transcriber, synthesize_and_write_session,
+    ProcessedSession, SessionOutputInput, archive_single_wav_track, build_transcriber,
+    synthesize_and_write_session,
 };
 use crate::commands::uninstall::format_bytes;
 use crate::config::Config;
 use crate::llm::Summarizer;
-use crate::transcribe::diarize::{Diarizer, assign_speakers_to_segments};
 use crate::transcribe::{Transcriber, merge_segments};
 use crate::ui::{
     PanelLine, PinnedScreen, SelectOption, StepItem, StepState, truncate_chars, wrap_text,
@@ -29,25 +28,25 @@ use crate::vault::markdown::format_duration;
 
 const MIC_OGG_NAME: &str = "mic.ogg";
 const SYSTEM_OGG_NAME: &str = "system.ogg";
-const MULTI_SPEAKER_FALLBACK: &str = "Speaker";
+const EXTERNAL_SPEAKER_LABEL: &str = "Call";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportMode {
-    MultiSpeaker,
+    Meeting,
     Solo,
 }
 
 impl ImportMode {
     pub fn wav_name(self) -> &'static str {
         match self {
-            Self::MultiSpeaker => SYSTEM_WAV_NAME,
+            Self::Meeting => SYSTEM_WAV_NAME,
             Self::Solo => MIC_WAV_NAME,
         }
     }
 
     pub fn ogg_name(self) -> &'static str {
         match self {
-            Self::MultiSpeaker => SYSTEM_OGG_NAME,
+            Self::Meeting => SYSTEM_OGG_NAME,
             Self::Solo => MIC_OGG_NAME,
         }
     }
@@ -155,39 +154,18 @@ pub fn process_imported_wav(
     cfg: &Config,
     params: &ImportWavParams<'_>,
     transcriber: &dyn Transcriber,
-    diarizer: Option<&dyn Diarizer>,
     summarizer: &dyn Summarizer,
     index: &mut VaultIndex,
 ) -> Result<ProcessedSession> {
     let total_start = Instant::now();
     let base_speaker = match params.mode {
         ImportMode::Solo => cfg.speaker_name.as_str(),
-        ImportMode::MultiSpeaker => MULTI_SPEAKER_FALLBACK,
+        ImportMode::Meeting => EXTERNAL_SPEAKER_LABEL,
     };
 
     let whisper_start = Instant::now();
-    let mut segments = transcriber.transcribe(params.wav_path, base_speaker)?;
+    let segments = transcriber.transcribe(params.wav_path, base_speaker)?;
     let whisper_elapsed = whisper_start.elapsed();
-
-    let diarization_elapsed = if params.mode == ImportMode::MultiSpeaker
-        && let Some(diarizer) = diarizer
-        && !segments.is_empty()
-        && params.wav_path.is_file()
-    {
-        let diarize_start = Instant::now();
-        match diarizer.diarize(params.wav_path) {
-            Ok(turns) => {
-                segments = assign_speakers_to_segments(segments, &turns, MULTI_SPEAKER_FALLBACK);
-                diarize_start.elapsed()
-            }
-            Err(err) => {
-                eprintln!("  ⚠ Speaker diarization skipped: {err:#}");
-                Duration::ZERO
-            }
-        }
-    } else {
-        Duration::ZERO
-    };
 
     let merged = merge_segments(Vec::new(), segments);
     let fallback_id = format!("rec-{}", params.started_at.format("%Y%m%d_%H%M%S"));
@@ -201,7 +179,6 @@ pub fn process_imported_wav(
             fallback_session_id: &fallback_id,
             segments: &merged,
             whisper_elapsed,
-            diarization_elapsed,
             total_start,
         },
         summarizer,
@@ -224,7 +201,7 @@ pub fn run_import_cli(
     let mode = if solo {
         ImportMode::Solo
     } else {
-        ImportMode::MultiSpeaker
+        ImportMode::Meeting
     };
 
     let display_name = file_name_display(&source);
@@ -253,9 +230,6 @@ pub fn run_import_cli(
     );
 
     let transcriber = build_transcriber(cfg);
-    let diarizer = (mode == ImportMode::MultiSpeaker)
-        .then(|| build_diarizer(cfg))
-        .flatten();
     let summarizer = cfg.build_summarizer()?;
     let mut index = VaultIndex::load_or_rebuild(&cfg.vault_dir)?;
 
@@ -269,7 +243,6 @@ pub fn run_import_cli(
             mode,
         },
         &transcriber,
-        diarizer.as_ref().map(|d| d as &dyn Diarizer),
         summarizer.as_ref(),
         &mut index,
     )?;
@@ -277,22 +250,12 @@ pub fn run_import_cli(
 
     println!("  Raw:     {}", result.raw_path.display());
     println!("  Summary: {}", result.summary_path.display());
-    if result.timings.diarization > Duration::ZERO {
-        println!(
-            "  Timing:  {:.1}s total (Whisper {:.1}s · Diarize {:.1}s · LLM {:.1}s)",
-            result.timings.total.as_secs_f64(),
-            result.timings.whisper.as_secs_f64(),
-            result.timings.diarization.as_secs_f64(),
-            result.timings.llm.as_secs_f64(),
-        );
-    } else {
-        println!(
-            "  Timing:  {:.1}s total (Whisper {:.1}s · LLM {:.1}s)",
-            result.timings.total.as_secs_f64(),
-            result.timings.whisper.as_secs_f64(),
-            result.timings.llm.as_secs_f64(),
-        );
-    }
+    println!(
+        "  Timing:  {:.1}s total (Whisper {:.1}s · LLM {:.1}s)",
+        result.timings.total.as_secs_f64(),
+        result.timings.whisper.as_secs_f64(),
+        result.timings.llm.as_secs_f64(),
+    );
 
     if keep_audio {
         archive_single_wav_track(
@@ -352,9 +315,8 @@ pub fn run_import_interactive(cfg: &Config, screen: &mut PinnedScreen) -> Result
         let file_size = fs::metadata(&source).map(|m| m.len()).unwrap_or(0);
         let started_at = resolve_file_started_at(&source);
 
-        let mode = match ask_import_mode_interactive(cfg, screen, &file_name, file_size)? {
-            Some(mode) => mode,
-            None => continue,
+        let Some(mode) = ask_import_mode_interactive(cfg, screen, &file_name, file_size)? else {
+            continue;
         };
 
         let name_panel = [
@@ -364,7 +326,7 @@ pub fn run_import_interactive(cfg: &Config, screen: &mut PinnedScreen) -> Result
             PanelLine::normal(format!(
                 "Mode : {}",
                 match mode {
-                    ImportMode::MultiSpeaker => "Meeting (multi-speaker)",
+                    ImportMode::Meeting => "External recording / meeting",
                     ImportMode::Solo => "Voice note (solo)",
                 }
             )),
@@ -395,19 +357,10 @@ pub fn run_import_interactive(cfg: &Config, screen: &mut PinnedScreen) -> Result
 
         let temp = tempdir().context("failed to create temp folder for audio decode")?;
         let wav_path = temp.path().join(mode.wav_name());
-        let will_diarize = mode == ImportMode::MultiSpeaker && cfg.diarization_enabled;
 
         let mut steps = vec![
             StepItem::pending("Decode audio to 16 kHz mono WAV (FFmpeg)"),
             StepItem::pending("Transcribe with Whisper + Silero VAD"),
-            StepItem {
-                label: "Diarize speakers (ONNX)".to_string(),
-                state: if will_diarize {
-                    StepState::Pending
-                } else {
-                    StepState::Skipped
-                },
-            },
             StepItem::pending("Summarize & link Obsidian note (LLM)"),
         ];
 
@@ -420,21 +373,18 @@ pub fn run_import_interactive(cfg: &Config, screen: &mut PinnedScreen) -> Result
 
         let total_start = Instant::now();
         let transcriber = build_transcriber(cfg);
-        let diarizer = (mode == ImportMode::MultiSpeaker)
-            .then(|| build_diarizer(cfg))
-            .flatten();
         let summarizer = cfg.build_summarizer()?;
         let mut index = VaultIndex::load_or_rebuild(&cfg.vault_dir)?;
 
         let base_speaker = match mode {
             ImportMode::Solo => cfg.speaker_name.as_str(),
-            ImportMode::MultiSpeaker => MULTI_SPEAKER_FALLBACK,
+            ImportMode::Meeting => EXTERNAL_SPEAKER_LABEL,
         };
 
         steps[1].state = StepState::Active;
         screen.render_steps("Transcribing audio...", &steps);
         let whisper_start = Instant::now();
-        let mut segments = transcriber.transcribe(&wav_path, base_speaker)?;
+        let segments = transcriber.transcribe(&wav_path, base_speaker)?;
         let whisper_elapsed = whisper_start.elapsed();
         steps[1].label = format!(
             "Transcribed {} segment(s) ({:.1}s)",
@@ -443,33 +393,7 @@ pub fn run_import_interactive(cfg: &Config, screen: &mut PinnedScreen) -> Result
         );
         steps[1].state = StepState::Done;
 
-        let diarization_elapsed = if let Some(ref diarizer) = diarizer
-            && !segments.is_empty()
-            && wav_path.is_file()
-        {
-            steps[2].state = StepState::Active;
-            screen.render_steps("Diarizing speakers...", &steps);
-            let diarize_start = Instant::now();
-            match diarizer.diarize(&wav_path) {
-                Ok(turns) => {
-                    segments =
-                        assign_speakers_to_segments(segments, &turns, MULTI_SPEAKER_FALLBACK);
-                    let elapsed = diarize_start.elapsed();
-                    steps[2].label = format!("Diarized speakers ({:.1}s)", elapsed.as_secs_f64());
-                    steps[2].state = StepState::Done;
-                    elapsed
-                }
-                Err(_) => {
-                    steps[2].label = "Diarization skipped (error)".to_string();
-                    steps[2].state = StepState::Skipped;
-                    Duration::ZERO
-                }
-            }
-        } else {
-            Duration::ZERO
-        };
-
-        steps[3].state = StepState::Active;
+        steps[2].state = StepState::Active;
         screen.render_steps("Generating Obsidian note...", &steps);
         let merged = merge_segments(Vec::new(), segments);
         let fallback_id = format!("rec-{}", started_at.format("%Y%m%d_%H%M%S"));
@@ -482,15 +406,14 @@ pub fn run_import_interactive(cfg: &Config, screen: &mut PinnedScreen) -> Result
                 fallback_session_id: &fallback_id,
                 segments: &merged,
                 whisper_elapsed,
-                diarization_elapsed,
                 total_start,
             },
             summarizer.as_ref(),
             &mut index,
         )?;
         index.save(&cfg.vault_dir)?;
-        steps[3].label = format!("Summarized ({:.1}s)", result.timings.llm.as_secs_f64());
-        steps[3].state = StepState::Done;
+        steps[2].label = format!("Summarized ({:.1}s)", result.timings.llm.as_secs_f64());
+        steps[2].state = StepState::Done;
 
         let archived_dir = if ask_archive_imported_audio_interactive(screen, &result)? {
             steps.push(StepItem {
@@ -515,22 +438,12 @@ pub fn run_import_interactive(cfg: &Config, screen: &mut PinnedScreen) -> Result
             None
         };
 
-        let timing_line = if result.timings.diarization > Duration::ZERO {
-            format!(
-                "Timing  : {:.1}s (Whisper {:.1}s · Diarize {:.1}s · LLM {:.1}s)",
-                result.timings.total.as_secs_f64(),
-                result.timings.whisper.as_secs_f64(),
-                result.timings.diarization.as_secs_f64(),
-                result.timings.llm.as_secs_f64(),
-            )
-        } else {
-            format!(
-                "Timing  : {:.1}s (Whisper {:.1}s · LLM {:.1}s)",
-                result.timings.total.as_secs_f64(),
-                result.timings.whisper.as_secs_f64(),
-                result.timings.llm.as_secs_f64(),
-            )
-        };
+        let timing_line = format!(
+            "Timing  : {:.1}s (Whisper {:.1}s · LLM {:.1}s)",
+            result.timings.total.as_secs_f64(),
+            result.timings.whisper.as_secs_f64(),
+            result.timings.llm.as_secs_f64(),
+        );
 
         let mut summary = vec![
             PanelLine::green(format!("✓ Imported: {}", result.title)),
@@ -572,17 +485,9 @@ fn ask_import_mode_interactive(
         PanelLine::empty(),
     ];
 
-    let mut meeting_preview = vec![PanelLine::gold("Meeting / multiple speakers")];
+    let mut meeting_preview = vec![PanelLine::gold("Meeting / external recording")];
     meeting_preview.extend(header.clone());
-    if cfg.diarization_enabled {
-        meeting_preview.push(PanelLine::cyan(
-            "Runs ONNX speaker diarization (Speaker 1, Speaker 2, ...).",
-        ));
-    } else {
-        meeting_preview.push(PanelLine::dim(
-            "Diarization is disabled in config — labels speech as Speaker.",
-        ));
-    }
+    meeting_preview.push(PanelLine::cyan("Labels speech as Call."));
     meeting_preview.push(PanelLine::dim(
         "Best for in-person meetings, interviews, or external calls.",
     ));
@@ -590,7 +495,7 @@ fn ask_import_mode_interactive(
     let mut solo_preview = vec![PanelLine::gold("Voice note / solo")];
     solo_preview.extend(header);
     solo_preview.push(PanelLine::cyan(format!(
-        "Attributes all speech to {} and skips diarization.",
+        "Attributes all speech to {}.",
         cfg.speaker_name
     )));
     solo_preview.push(PanelLine::dim(
@@ -598,9 +503,9 @@ fn ask_import_mode_interactive(
     ));
 
     let options = [
-        SelectOption::new("Meeting / multiple speakers (diarization)", meeting_preview),
+        SelectOption::new("Meeting / external recording", meeting_preview),
         SelectOption::new(
-            format!("Voice note / solo ({}, no diarization)", cfg.speaker_name),
+            format!("Voice note / solo ({})", cfg.speaker_name),
             solo_preview,
         ),
     ];
@@ -610,7 +515,7 @@ fn ask_import_mode_interactive(
     };
 
     Ok(Some(if choice == 0 {
-        ImportMode::MultiSpeaker
+        ImportMode::Meeting
     } else {
         ImportMode::Solo
     }))
@@ -620,22 +525,12 @@ fn ask_archive_imported_audio_interactive(
     screen: &mut PinnedScreen,
     result: &ProcessedSession,
 ) -> Result<bool> {
-    let timing = if result.timings.diarization > Duration::ZERO {
-        format!(
-            "Timing: {:.1}s (Whisper {:.1}s · Diarize {:.1}s · LLM {:.1}s)",
-            result.timings.total.as_secs_f64(),
-            result.timings.whisper.as_secs_f64(),
-            result.timings.diarization.as_secs_f64(),
-            result.timings.llm.as_secs_f64(),
-        )
-    } else {
-        format!(
-            "Timing: {:.1}s (Whisper {:.1}s · LLM {:.1}s)",
-            result.timings.total.as_secs_f64(),
-            result.timings.whisper.as_secs_f64(),
-            result.timings.llm.as_secs_f64(),
-        )
-    };
+    let timing = format!(
+        "Timing: {:.1}s (Whisper {:.1}s · LLM {:.1}s)",
+        result.timings.total.as_secs_f64(),
+        result.timings.whisper.as_secs_f64(),
+        result.timings.llm.as_secs_f64(),
+    );
 
     let base_info = vec![
         PanelLine::green(format!("✓ Note generated: {}", result.title)),
@@ -682,13 +577,11 @@ fn file_name_display(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     use chrono::TimeZone;
 
     use crate::llm::{SummaryOutput, SummaryRequest};
     use crate::transcribe::Segment;
-    use crate::transcribe::diarize::DiarizationTurn;
 
     struct StubTranscriber;
 
@@ -711,28 +604,6 @@ mod tests {
         }
     }
 
-    struct TrackingDiarizer {
-        called: AtomicBool,
-    }
-
-    impl Diarizer for TrackingDiarizer {
-        fn diarize(&self, _wav_path: &Path) -> Result<Vec<DiarizationTurn>> {
-            self.called.store(true, Ordering::SeqCst);
-            Ok(vec![
-                DiarizationTurn {
-                    start_ms: 900,
-                    end_ms: 4_100,
-                    speaker_id: 0,
-                },
-                DiarizationTurn {
-                    start_ms: 4_400,
-                    end_ms: 8_100,
-                    speaker_id: 1,
-                },
-            ])
-        }
-    }
-
     struct StubSummarizer;
 
     impl Summarizer for StubSummarizer {
@@ -741,11 +612,8 @@ mod tests {
                 title: "Imported Meeting".to_string(),
                 overview: "Summary of imported audio.".to_string(),
                 key_points: vec!["Point one".to_string()],
-                decisions: vec![],
-                action_items: vec![],
                 tags: vec!["imported".to_string()],
-                new_tags: vec![],
-                related: vec![],
+                ..Default::default()
             })
         }
     }
@@ -754,7 +622,7 @@ mod tests {
     fn normalizes_drag_and_drop_quoted_paths_and_whitespace() {
         let double_quoted = r#"  "D:\recordings\voice note.m4a"  "#;
         let single_quoted = "  '/tmp/meeting.ogg' ";
-        let ps_drag = r#"& 'C:\Users\rafael\Documents\Gravações de som\memo.m4a'"#;
+        let ps_drag = r#"& 'C:\Users\alice\Documents\Gravações de som\memo.m4a'"#;
 
         let normalized_double = normalize_input_path(double_quoted);
         let normalized_single = normalize_input_path(single_quoted);
@@ -767,17 +635,17 @@ mod tests {
         assert_eq!(normalized_single, PathBuf::from("/tmp/meeting.ogg"));
         assert_eq!(
             normalized_ps,
-            PathBuf::from(r"C:\Users\rafael\Documents\Gravações de som\memo.m4a")
+            PathBuf::from(r"C:\Users\alice\Documents\Gravações de som\memo.m4a")
         );
     }
 
     #[test]
     fn unescapes_posix_drag_and_drop_backslashes_for_macos_and_linux() {
-        let escaped = r"/Users/rafael/Voice\ Memos/Sync\ \(1\).m4a";
+        let escaped = r"/Users/alice/Voice\ Memos/Sync\ \(1\).m4a";
 
         let unescaped = unescape_posix_path(escaped);
 
-        assert_eq!(unescaped, "/Users/rafael/Voice Memos/Sync (1).m4a");
+        assert_eq!(unescaped, "/Users/alice/Voice Memos/Sync (1).m4a");
     }
 
     #[test]
@@ -805,7 +673,7 @@ mod tests {
 
     #[test]
     fn maps_import_modes_to_expected_wav_and_ogg_track_names() {
-        let meeting = ImportMode::MultiSpeaker;
+        let meeting = ImportMode::Meeting;
         let solo = ImportMode::Solo;
 
         let meeting_names = (meeting.wav_name(), meeting.ogg_name());
@@ -816,7 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn diarizes_imported_audio_in_multi_speaker_mode() {
+    fn labels_imported_meeting_audio_as_call_with_exact_duration() {
         let dir = tempdir().expect("tempdir");
         let vault_dir = dir.path().join("vault");
         ensure_vault_layout(&vault_dir).expect("vault");
@@ -824,10 +692,7 @@ mod tests {
         fs::write(&wav_path, vec![0u8; 4_096]).expect("write wav");
         let mut cfg = Config::defaults();
         cfg.vault_dir = vault_dir.clone();
-        cfg.speaker_name = "Rafael".to_string();
-        let diarizer = TrackingDiarizer {
-            called: AtomicBool::new(false),
-        };
+        cfg.speaker_name = "Alice".to_string();
         let mut index = VaultIndex::load_or_rebuild(&vault_dir).expect("index");
         let started_at = Local.with_ymd_and_hms(2026, 12, 20, 10, 0, 0).unwrap();
 
@@ -838,25 +703,23 @@ mod tests {
                 started_at,
                 duration_secs: 95,
                 name: None,
-                mode: ImportMode::MultiSpeaker,
+                mode: ImportMode::Meeting,
             },
             &StubTranscriber,
-            Some(&diarizer),
             &StubSummarizer,
             &mut index,
         )
-        .expect("process multi-speaker import");
+        .expect("process meeting import");
         let raw = fs::read_to_string(&processed.raw_path).expect("read raw");
         let summary = fs::read_to_string(&processed.summary_path).expect("read summary");
 
-        assert!(diarizer.called.load(Ordering::SeqCst));
-        assert!(raw.contains("[00:01] **Speaker 1**: First statement."));
-        assert!(raw.contains("[00:04] **Speaker 2**: Second statement."));
+        assert!(raw.contains("[00:01] **Call**: First statement."));
+        assert!(raw.contains("[00:04] **Call**: Second statement."));
         assert!(summary.contains("duration: \"01:35\""));
     }
 
     #[test]
-    fn skips_diarization_and_uses_speaker_name_in_solo_mode() {
+    fn uses_configured_speaker_name_in_solo_mode() {
         let dir = tempdir().expect("tempdir");
         let vault_dir = dir.path().join("vault");
         ensure_vault_layout(&vault_dir).expect("vault");
@@ -864,10 +727,7 @@ mod tests {
         fs::write(&wav_path, vec![0u8; 4_096]).expect("write wav");
         let mut cfg = Config::defaults();
         cfg.vault_dir = vault_dir.clone();
-        cfg.speaker_name = "Rafael".to_string();
-        let diarizer = TrackingDiarizer {
-            called: AtomicBool::new(false),
-        };
+        cfg.speaker_name = "Alice".to_string();
         let mut index = VaultIndex::load_or_rebuild(&vault_dir).expect("index");
         let started_at = Local.with_ymd_and_hms(2026, 12, 20, 11, 30, 0).unwrap();
 
@@ -881,16 +741,14 @@ mod tests {
                 mode: ImportMode::Solo,
             },
             &StubTranscriber,
-            Some(&diarizer),
             &StubSummarizer,
             &mut index,
         )
         .expect("process solo import");
         let raw = fs::read_to_string(&processed.raw_path).expect("read raw");
 
-        assert!(!diarizer.called.load(Ordering::SeqCst));
-        assert!(raw.contains("[00:01] **Rafael**: First statement."));
-        assert!(raw.contains("[00:04] **Rafael**: Second statement."));
+        assert!(raw.contains("[00:01] **Alice**: First statement."));
+        assert!(raw.contains("[00:04] **Alice**: Second statement."));
         assert!(
             processed
                 .output_dir

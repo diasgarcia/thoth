@@ -17,7 +17,7 @@
   </p>
 
   <p>
-    Local-first call recorder, GPU transcriber (<code>whisper.cpp</code> + Silero VAD + ONNX diarization),<br />
+    Local-first call recorder, GPU transcriber (<code>whisper.cpp</code> + Silero VAD),<br />
     and Obsidian knowledge synthesizer powered by <b>Ollama</b> or OpenAI-compatible APIs.
   </p>
 </div>
@@ -58,7 +58,7 @@
 
 1. Download `thoth-*-windows-x86_64.zip` from [GitHub Releases](https://github.com/diasgarcia/thoth/releases/latest) and extract it.
 2. **Double-click `thoth.exe`** and pick **Express install** (auto-detects your GPU and installs everything) or **Custom install** (vault, Ollama / DeepSeek / OpenAI API, models, language).
-   - Installs `thoth.exe` into `%LOCALAPPDATA%\thoth\bin`, registers User `PATH`, Start Menu shortcut, and Windows Installed Apps, and downloads `whisper-cli.exe`, `ffmpeg.exe`, Whisper + Silero VAD, ONNX diarization, and portable `ollama.exe`.
+   - Installs `thoth.exe` into `%LOCALAPPDATA%\thoth\bin`, registers User `PATH`, Start Menu shortcut, and Windows Installed Apps, and downloads `whisper-cli.exe`, `ffmpeg.exe`, Whisper + Silero VAD, and portable `ollama.exe`.
    - You can safely delete the downloaded `.zip` and extraction folder afterward.
 3. Double-click `thoth.exe` anytime (or run `thoth ui`) to open the Control Center.
 
@@ -91,18 +91,17 @@ thoth ui
 ```bash
 thoth start [name]    # Record mic + system audio in the background
 thoth stop            # Stop recording and enqueue it
-thoth process         # Transcribe, diarize remote speakers & generate Obsidian notes
+thoth process         # Transcribe & generate Obsidian notes
 thoth import call.m4a # Import an existing audio file (.m4a, .mp3, .ogg, .wav, ...)
 ```
 
 ## What It Does
 
-- **Dual-track native capture:** records microphone + system loopback simultaneously (WASAPI on Windows, PipeWire/PulseAudio on Linux, AVAudioEngine + CoreAudio Process Taps on macOS 14.2+), resampled to 16 kHz mono (`rubato`).
+- **Dual-track native capture:** records microphone + system loopback simultaneously (WASAPI on Windows, PipeWire/PulseAudio on Linux, AVAudioEngine + CoreAudio Process Taps on macOS 14.2+), resampled to 16 kHz mono (`rubato`), separating your voice from the call cleanly with zero overhead.
 - **GPU transcription + VAD:** runs `whisper-cli` (CUDA / Metal / CPU) with Silero VAD for clean speaker timelines.
-- **Local ONNX speaker diarization:** separates remote call participants (`Speaker 1`, `Speaker 2`, …) offline via `sherpa-onnx` (PyAnnote 3.0 + WeSpeaker ResNet34-LM) with zero Python dependencies.
-- **Obsidian-native notes:** generates YAML frontmatter, `Key Points`, `Decisions`, `Action Items`, reusable tags (`.thoth-index.toml`), and validated `[[wikilinks]]`.
-- **Local or cloud LLMs:** auto-manages local `ollama serve` (offline) or connects to DeepSeek, OpenAI, Groq, OpenRouter, or any OpenAI-compatible API.
-- **External audio import:** transcribe and summarize existing audio/video files (`.m4a`, `.mp3`, `.ogg`, `.wav`, `.mp4`, etc.) via `thoth import <path>` (multi-speaker diarization by default, or `--solo` for voice notes).
+- **Obsidian-native notes & long-call chunking:** generates YAML frontmatter, `Key Points`, `Decisions`, `Action Items`, reusable tags (`.thoth-index.toml`), and validated `[[wikilinks]]`, with automatic Map-Reduce chunking for long calls.
+- **Local or cloud LLMs:** auto-manages local `ollama serve` (offline) or connects to DeepSeek, OpenAI, Groq, OpenRouter, or any OpenAI-compatible API — switchable anytime via the modular `thoth config` menu.
+- **External audio import:** transcribe and summarize existing audio/video files (`.m4a`, `.mp3`, `.ogg`, `.wav`, `.mp4`, etc.) via `thoth import <path>` (or `--solo` for voice notes).
 - **Reprocess existing notes:** re-summarize with a different LLM or re-transcribe archived `.ogg` audio across one, several, or all notes (`thoth reprocess`).
 
 ## Commands
@@ -129,7 +128,7 @@ thoth uninstall               Interactive uninstaller (keeps notes safe by defau
 ├── .queue/                                   # pending recordings
 ├── .thoth-index.toml                         # tag vocabulary + note index
 └── YYYY/MM/DD/rec-YYYYMMDD_HHMMSS-<slug>/
-    ├── raw.md                                # chronological [Speaker] / [Speaker 1] transcript
+    ├── raw.md                                # chronological [Your Name] / [Call] transcript
     └── YYYY-MM-DD - <Title>.md               # Obsidian summary with frontmatter & [[wikilinks]]
 ```
 

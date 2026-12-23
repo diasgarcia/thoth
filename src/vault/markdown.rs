@@ -94,12 +94,59 @@ pub fn validate_related_links(proposed: &[String], known_files: &[&str]) -> Vec<
     valid
 }
 
+struct NoteLabels {
+    topics: &'static str,
+    decisions: &'static str,
+    action_items: &'static str,
+    waiting_on: &'static str,
+    related: &'static str,
+    source_prefix: &'static str,
+    raw_link_text: &'static str,
+}
+
+fn labels_for_language(summary_language: &str) -> NoteLabels {
+    let lower = summary_language.trim().to_ascii_lowercase();
+    if lower.starts_with("pt") {
+        NoteLabels {
+            topics: "Tópicos",
+            decisions: "Decisões",
+            action_items: "Próximos Passos",
+            waiting_on: "Aguardando",
+            related: "Relacionadas",
+            source_prefix: "Fonte",
+            raw_link_text: "Transcrição bruta",
+        }
+    } else if lower.starts_with("es") {
+        NoteLabels {
+            topics: "Temas",
+            decisions: "Decisiones",
+            action_items: "Próximos Pasos",
+            waiting_on: "Pendiente de Terceros",
+            related: "Relacionadas",
+            source_prefix: "Fuente",
+            raw_link_text: "Transcripción original",
+        }
+    } else {
+        NoteLabels {
+            topics: "Topics",
+            decisions: "Decisions",
+            action_items: "Action Items",
+            waiting_on: "Waiting On",
+            related: "Related",
+            source_prefix: "Source",
+            raw_link_text: "Raw transcript",
+        }
+    }
+}
+
 pub fn render_summary_markdown(
     started_at: DateTime<Local>,
     duration_secs: u64,
     summary: &SummaryOutput,
     valid_related: &[String],
+    summary_language: &str,
 ) -> String {
+    let labels = labels_for_language(summary_language);
     let date = started_at.format("%Y-%m-%d").to_string();
     let time = started_at.format("%H:%M").to_string();
     let duration = format_duration(duration_secs);
@@ -129,13 +176,34 @@ pub fn render_summary_markdown(
 
     out.push_str(&format!("# {}\n\n", summary.title.trim()));
 
-    if !summary.overview.trim().is_empty() {
-        out.push_str(summary.overview.trim());
-        out.push_str("\n\n");
+    let overview = summary.overview.trim();
+    if !overview.is_empty() {
+        out.push_str("> [!summary]\n");
+        for line in overview.lines() {
+            out.push_str(&format!("> {}\n", line.trim()));
+        }
+        out.push('\n');
     }
 
-    if !summary.key_points.is_empty() {
-        out.push_str("## Key Points\n\n");
+    if !summary.topics.is_empty() {
+        out.push_str(&format!("## {}\n\n", labels.topics));
+        let show_subheadings =
+            summary.topics.len() > 1 || !summary.topics[0].heading.trim().is_empty();
+        for section in &summary.topics {
+            let heading = section.heading.trim();
+            if show_subheadings && !heading.is_empty() {
+                out.push_str(&format!("### {heading}\n\n"));
+            }
+            for point in &section.points {
+                let p = point.trim();
+                if !p.is_empty() {
+                    out.push_str(&format!("- {p}\n"));
+                }
+            }
+            out.push('\n');
+        }
+    } else if !summary.key_points.is_empty() {
+        out.push_str(&format!("## {}\n\n", labels.topics));
         for point in &summary.key_points {
             let p = point.trim();
             if !p.is_empty() {
@@ -146,7 +214,7 @@ pub fn render_summary_markdown(
     }
 
     if !summary.decisions.is_empty() {
-        out.push_str("## Decisions\n\n");
+        out.push_str(&format!("## {}\n\n", labels.decisions));
         for decision in &summary.decisions {
             let d = decision.trim();
             if !d.is_empty() {
@@ -157,7 +225,7 @@ pub fn render_summary_markdown(
     }
 
     if !summary.action_items.is_empty() {
-        out.push_str("## Action Items\n\n");
+        out.push_str(&format!("## {}\n\n", labels.action_items));
         for item in &summary.action_items {
             let a = item.trim();
             if !a.is_empty() {
@@ -167,8 +235,19 @@ pub fn render_summary_markdown(
         out.push('\n');
     }
 
+    if !summary.waiting_on.is_empty() {
+        out.push_str(&format!("## {}\n\n", labels.waiting_on));
+        for item in &summary.waiting_on {
+            let w = item.trim();
+            if !w.is_empty() {
+                out.push_str(&format!("- {w}\n"));
+            }
+        }
+        out.push('\n');
+    }
+
     if !valid_related.is_empty() {
-        out.push_str("## Related\n\n");
+        out.push_str(&format!("## {}\n\n", labels.related));
         for link in valid_related {
             out.push_str(&format!("- [[{link}]]\n"));
         }
@@ -176,7 +255,10 @@ pub fn render_summary_markdown(
     }
 
     out.push_str("---\n\n");
-    out.push_str("Source: [Raw transcript](./raw.md)\n");
+    out.push_str(&format!(
+        "{}: [{}](./raw.md)\n",
+        labels.source_prefix, labels.raw_link_text
+    ));
     out
 }
 
@@ -220,28 +302,46 @@ mod tests {
     }
 
     #[test]
-    fn renders_obsidian_summary_markdown_with_frontmatter_and_sections() {
+    fn renders_obsidian_summary_markdown_with_localized_headings_callout_and_waiting_on() {
         let dt = Local.with_ymd_and_hms(2026, 12, 18, 14, 30, 0).unwrap();
         let summary = SummaryOutput {
             title: "API v2 Alignment".to_string(),
             overview: "Aligned migration scope and timeline.".to_string(),
-            key_points: vec!["Postgres chosen over MongoDB".to_string()],
+            topics: vec![
+                crate::llm::TopicSection {
+                    heading: "Database".to_string(),
+                    points: vec!["Postgres chosen over MongoDB".to_string()],
+                },
+                crate::llm::TopicSection {
+                    heading: "Rollout".to_string(),
+                    points: vec!["Gradual rollout behind feature flag".to_string()],
+                },
+            ],
+            key_points: Vec::new(),
             decisions: vec!["Ship v2 behind feature flag".to_string()],
             action_items: vec!["Create initial migration script".to_string()],
+            waiting_on: vec!["E2E videos shared for review".to_string()],
             tags: vec!["#Architecture".to_string(), "api".to_string()],
             new_tags: Vec::new(),
             related: vec!["2026-12-10 - API Design".to_string()],
         };
         let valid_links = vec!["2026-12-10 - API Design".to_string()];
 
-        let md = render_summary_markdown(dt, 185, &summary, &valid_links);
+        let md_pt = render_summary_markdown(dt, 185, &summary, &valid_links, "pt-BR");
+        let md_en = render_summary_markdown(dt, 185, &summary, &valid_links, "en");
 
-        assert!(md.contains("date: 2026-12-18"));
-        assert!(md.contains("duration: \"03:05\""));
-        assert!(md.contains("tags: [architecture, api]"));
-        assert!(md.contains("  - \"[[2026-12-10 - API Design]]\""));
-        assert!(md.contains("# API v2 Alignment"));
-        assert!(md.contains("- [ ] Create initial migration script"));
-        assert!(md.contains("[Raw transcript](./raw.md)"));
+        assert!(md_pt.contains("date: 2026-12-18"));
+        assert!(md_pt.contains("duration: \"03:05\""));
+        assert!(md_pt.contains("tags: [architecture, api]"));
+        assert!(md_pt.contains("> [!summary]\n> Aligned migration scope and timeline."));
+        assert!(md_pt.contains("## Tópicos"));
+        assert!(md_pt.contains("### Database"));
+        assert!(md_pt.contains("## Próximos Passos\n\n- [ ] Create initial migration script"));
+        assert!(md_pt.contains("## Aguardando\n\n- E2E videos shared for review"));
+        assert!(md_pt.contains("Fonte: [Transcrição bruta](./raw.md)"));
+        assert!(md_en.contains("## Topics"));
+        assert!(md_en.contains("## Action Items"));
+        assert!(md_en.contains("## Waiting On"));
+        assert!(md_en.contains("Source: [Raw transcript](./raw.md)"));
     }
 }

@@ -7,10 +7,9 @@ use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 use tempfile::tempdir;
 
 use crate::audio::{MIC_WAV_NAME, SYSTEM_WAV_NAME, decode_ogg_to_wav_16k};
-use crate::commands::process::{ProcessingTimings, build_diarizer, build_transcriber};
+use crate::commands::process::{ProcessingTimings, build_transcriber};
 use crate::config::Config;
 use crate::llm::{Summarizer, SummaryRequest};
-use crate::transcribe::diarize::{Diarizer, assign_speakers_to_segments};
 use crate::transcribe::{
     Transcriber, merge_segments, render_plain_transcript, render_raw_markdown,
 };
@@ -290,13 +289,11 @@ pub fn reprocess_session(
     session: &ExistingSession,
     mode: ReprocessMode,
     transcriber: Option<&dyn Transcriber>,
-    diarizer: Option<&dyn Diarizer>,
     summarizer: &dyn Summarizer,
     index: &mut VaultIndex,
 ) -> Result<ReprocessResult> {
     let total_start = Instant::now();
     let mut whisper_elapsed = Duration::ZERO;
-    let mut diarization_elapsed = Duration::ZERO;
 
     let plain_transcript = match mode {
         ReprocessMode::Resummarize => {
@@ -328,28 +325,12 @@ pub fn reprocess_session(
             } else {
                 Vec::new()
             };
-            let mut sys_segments = if sys_wav.is_file() {
+            let sys_segments = if sys_wav.is_file() {
                 transcriber.transcribe(&sys_wav, "Call")?
             } else {
                 Vec::new()
             };
             whisper_elapsed = whisper_start.elapsed();
-
-            if let Some(diarizer) = diarizer
-                && !sys_segments.is_empty()
-                && sys_wav.is_file()
-            {
-                let diarize_start = Instant::now();
-                match diarizer.diarize(&sys_wav) {
-                    Ok(turns) => {
-                        sys_segments = assign_speakers_to_segments(sys_segments, &turns, "Call");
-                        diarization_elapsed = diarize_start.elapsed();
-                    }
-                    Err(err) => {
-                        eprintln!("  ⚠ Speaker diarization skipped: {err:#}");
-                    }
-                }
-            }
 
             let merged = merge_segments(mic_segments, sys_segments);
             let raw_md = render_raw_markdown(session.started_at, &session.session_id, &merged);
@@ -381,6 +362,7 @@ pub fn reprocess_session(
         } else {
             &plain_transcript
         },
+        owner_name: &cfg.speaker_name,
         user_title_hint: None,
         summary_language: &cfg.summary_language,
         existing_tags: &index.tags,
@@ -396,6 +378,7 @@ pub fn reprocess_session(
         session.duration_secs,
         &summary,
         &valid_related,
+        &cfg.summary_language,
     );
     let new_summary_path = session.session_dir.join(format!("{note_stem}.md"));
     fs::write(&new_summary_path, summary_md)
@@ -436,7 +419,6 @@ pub fn reprocess_session(
         title: summary.title,
         timings: ProcessingTimings {
             whisper: whisper_elapsed,
-            diarization: diarization_elapsed,
             llm: llm_elapsed,
             total: total_start.elapsed(),
         },
@@ -490,9 +472,6 @@ pub fn run_reprocess_cli(cfg: &Config, full: bool, all: bool, last: Option<usize
     };
 
     let transcriber = (mode == ReprocessMode::FullAudio).then(|| build_transcriber(cfg));
-    let diarizer = (mode == ReprocessMode::FullAudio)
-        .then(|| build_diarizer(cfg))
-        .flatten();
     let summarizer = cfg.build_summarizer()?;
     let mut index = VaultIndex::load_or_rebuild(&cfg.vault_dir)?;
 
@@ -509,19 +488,25 @@ pub fn run_reprocess_cli(cfg: &Config, full: bool, all: bool, last: Option<usize
             session,
             mode,
             transcriber.as_ref().map(|t| t as &dyn Transcriber),
-            diarizer.as_ref().map(|d| d as &dyn Diarizer),
             summarizer.as_ref(),
             &mut index,
         )?;
         index.save(&cfg.vault_dir)?;
         println!("  Summary: {}", res.summary_path.display());
-        println!(
-            "  Timing:  {:.1}s total (Whisper {:.1}s · Diarize {:.1}s · LLM {:.1}s)",
-            res.timings.total.as_secs_f64(),
-            res.timings.whisper.as_secs_f64(),
-            res.timings.diarization.as_secs_f64(),
-            res.timings.llm.as_secs_f64(),
-        );
+        if res.timings.whisper > Duration::ZERO {
+            println!(
+                "  Timing:  {:.1}s total (Whisper {:.1}s · LLM {:.1}s)",
+                res.timings.total.as_secs_f64(),
+                res.timings.whisper.as_secs_f64(),
+                res.timings.llm.as_secs_f64(),
+            );
+        } else {
+            println!(
+                "  Timing:  {:.1}s total (LLM {:.1}s)",
+                res.timings.total.as_secs_f64(),
+                res.timings.llm.as_secs_f64(),
+            );
+        }
     }
 
     println!("\nDone.");
@@ -557,20 +542,12 @@ pub fn run_reprocess_interactive(cfg: &Config, screen: &mut PinnedScreen) -> Res
         );
         let full_preview = build_mode_preview(
             "Full reprocess from archived .ogg audio",
-            &format!(
-                "Whisper + {} + {}",
-                if cfg.diarization_enabled {
-                    "Diarization"
-                } else {
-                    "No diarize"
-                },
-                cfg.llm_model
-            ),
+            &format!("Whisper + {}", cfg.llm_model),
             &audio_sessions,
             if audio_sessions.is_empty() {
                 "No recordings have saved .ogg audio in .audio/."
             } else {
-                "Re-runs Whisper + Diarization + LLM and updates raw.md."
+                "Re-runs Whisper + LLM and updates raw.md."
             },
         );
 
@@ -608,7 +585,7 @@ pub fn run_reprocess_interactive(cfg: &Config, screen: &mut PinnedScreen) -> Res
                         PanelLine::gold("No archived .ogg audio available"),
                         PanelLine::empty(),
                         PanelLine::dim("Keep audio as .ogg when processing to enable"),
-                        PanelLine::dim("full Whisper + Diarization reprocessing later."),
+                        PanelLine::dim("full Whisper reprocessing later."),
                     ]);
                     screen.wait_enter_to_continue("Press Enter or Esc to go back...");
                     continue;
@@ -650,9 +627,6 @@ pub fn run_reprocess_interactive(cfg: &Config, screen: &mut PinnedScreen) -> Res
         }
 
         let transcriber = (mode == ReprocessMode::FullAudio).then(|| build_transcriber(cfg));
-        let diarizer = (mode == ReprocessMode::FullAudio)
-            .then(|| build_diarizer(cfg))
-            .flatten();
         let summarizer = cfg.build_summarizer()?;
         let mut index = VaultIndex::load_or_rebuild(&cfg.vault_dir)?;
 
@@ -674,7 +648,6 @@ pub fn run_reprocess_interactive(cfg: &Config, screen: &mut PinnedScreen) -> Res
                 session,
                 mode,
                 transcriber.as_ref().map(|t| t as &dyn Transcriber),
-                diarizer.as_ref().map(|d| d as &dyn Diarizer),
                 summarizer.as_ref(),
                 &mut index,
             )?;
@@ -697,9 +670,8 @@ pub fn run_reprocess_interactive(cfg: &Config, screen: &mut PinnedScreen) -> Res
             summary.push(PanelLine::bold(format!("• {}", res.title)));
             let timing = if res.timings.whisper > Duration::ZERO {
                 format!(
-                    "  Whisper {:.1}s · Diarize {:.1}s · LLM {:.1}s",
+                    "  Whisper {:.1}s · LLM {:.1}s",
                     res.timings.whisper.as_secs_f64(),
-                    res.timings.diarization.as_secs_f64(),
                     res.timings.llm.as_secs_f64()
                 )
             } else {
@@ -770,7 +742,7 @@ fn build_notes_multiselect_panel(
     let selected_count = checked.iter().filter(|&&c| c).count();
     let mode_tag = match mode {
         ReprocessMode::Resummarize => "Re-summarize (LLM only)",
-        ReprocessMode::FullAudio => "Full reprocess (Whisper + Diarize + LLM)",
+        ReprocessMode::FullAudio => "Full reprocess (Whisper + LLM)",
     };
     let mut lines = vec![
         PanelLine::gold(mode_tag),
@@ -823,16 +795,6 @@ fn build_confirm_reprocess_panel(
         PanelLine::empty(),
         PanelLine::normal(format!("LLM     : {}", cfg.llm_model)),
     ];
-    if mode == ReprocessMode::FullAudio {
-        lines.push(PanelLine::normal(format!(
-            "Diarize : {}",
-            if cfg.diarization_enabled {
-                "Enabled (ONNX)"
-            } else {
-                "Disabled"
-            }
-        )));
-    }
     lines.push(PanelLine::empty());
     for s in selected.iter().take(5) {
         lines.push(PanelLine::cyan(format!("  • {}", s.display_label)));
@@ -862,11 +824,8 @@ mod tests {
                 title: self.title.clone(),
                 overview: "Updated overview from newer model.".to_string(),
                 key_points: vec!["Reprocessed key point".to_string()],
-                decisions: vec![],
-                action_items: vec![],
                 tags: vec!["architecture".to_string()],
-                new_tags: vec![],
-                related: vec![],
+                ..Default::default()
             })
         }
     }
@@ -976,7 +935,6 @@ type: raw-transcript
             &cfg,
             &sessions[0],
             ReprocessMode::Resummarize,
-            None,
             None,
             &llm,
             &mut index,
