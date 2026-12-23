@@ -484,10 +484,9 @@ fn download_and_install_release(release: &ThothRelease) -> Result<UpdateOutcome>
 }
 
 pub fn extract_tag_from_release_url(url: &str) -> Option<String> {
-    let (_, after) = url.split_once("/releases/tag/")?;
-    let tag = after.split(['/', '?', '#']).next()?.trim();
-    parse_semver(tag)?;
-    Some(tag.to_string())
+    let tag = crate::setup::extract_release_tag_from_url(url)?;
+    parse_semver(&tag)?;
+    Some(tag)
 }
 
 pub fn build_release_from_tag(tag: &str) -> ThothRelease {

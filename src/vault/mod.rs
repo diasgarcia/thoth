@@ -239,6 +239,33 @@ pub fn select_sessions(sessions: Vec<QueuedSession>, last: Option<usize>) -> Vec
     }
 }
 
+pub fn count_markdown_notes(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut count = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|s| s.starts_with('.'))
+        {
+            continue;
+        }
+        if path.is_dir() {
+            count += count_markdown_notes(&path);
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,5 +370,22 @@ mod tests {
                 .join("20")
                 .join("rec-20261220_140000-voice-note-2")
         );
+    }
+
+    #[test]
+    fn counts_markdown_notes_recursively_skipping_hidden_directories() {
+        let dir = tempdir().expect("tempdir");
+        let note_dir = dir.path().join("2026").join("12");
+        let hidden_dir = dir.path().join(".queue").join("rec-1");
+        fs::create_dir_all(&note_dir).expect("mkdir note_dir");
+        fs::create_dir_all(&hidden_dir).expect("mkdir hidden_dir");
+        fs::write(note_dir.join("summary.md"), "# Summary").expect("write summary");
+        fs::write(note_dir.join("raw.md"), "# Raw").expect("write raw");
+        fs::write(note_dir.join("audio.ogg"), b"ogg").expect("write ogg");
+        fs::write(hidden_dir.join("ignored.md"), "# Ignored").expect("write hidden");
+
+        let count = count_markdown_notes(dir.path());
+
+        assert_eq!(count, 2);
     }
 }
