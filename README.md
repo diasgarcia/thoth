@@ -10,6 +10,7 @@
   </p>
 
   <p>
+    <a href="https://diasgarcia.github.io/thoth/"><img src="https://img.shields.io/badge/docs-mdBook-f5a623?style=flat-square&labelColor=242428" alt="docs" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-8957e5?style=flat-square&labelColor=242428" alt="license MIT" /></a>
     <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-2024-ce422b?style=flat-square&labelColor=242428" alt="rust 2024" /></a>
     <a href="#quick-start"><img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-0078d4?style=flat-square&labelColor=242428" alt="platform Windows | Linux | macOS" /></a>
@@ -54,7 +55,15 @@
 
 ## Quick Start
 
-### Windows (x86_64)
+### Via npm / npx (Windows, Linux, macOS Apple Silicon)
+
+```bash
+npx @diasgarcia/thoth            # Launch setup wizard / interactive Control Center
+# or install globally:
+npm install -g @diasgarcia/thoth
+```
+
+### Windows (x86_64) — Standalone Archive
 
 1. Download `thoth-*-windows-x86_64.zip` from [GitHub Releases](https://github.com/diasgarcia/thoth/releases/latest) and extract it.
 2. **Double-click `thoth.exe`** and pick **Express install** (auto-detects your GPU and installs everything) or **Custom install** (vault, Ollama / DeepSeek / OpenAI API, models, language).

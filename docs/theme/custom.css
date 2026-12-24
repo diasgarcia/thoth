@@ -1,0 +1,40 @@
+.content main img {
+    border-radius: 8px;
+    max-width: 100%;
+    height: auto;
+}
+
+.thoth-hero {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+    margin-bottom: 1.25rem;
+}
+
+.thoth-hero img {
+    width: 56px;
+    height: 56px;
+    border-radius: 10px;
+}
+
+.thoth-hero h1 {
+    margin: 0;
+}
+
+.thoth-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 1rem;
+    margin: 1.25rem 0;
+}
+
+.thoth-grid figure {
+    margin: 0;
+    text-align: center;
+}
+
+.thoth-grid figcaption {
+    font-size: 0.85em;
+    opacity: 0.8;
+    margin-top: 0.4rem;
+}

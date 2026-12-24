@@ -1,4 +1,6 @@
 /target
+/dist
+/docs/book
 *.wav
 *.ogg
 .DS_Store
