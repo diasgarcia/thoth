@@ -1,0 +1,23 @@
+[book]
+title = "thoth"
+description = "Local-first call recorder, Whisper GPU transcriber, and Obsidian knowledge synthesizer."
+authors = ["Rafael Dias Garcia"]
+language = "en"
+src = "src"
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+default-theme = "ayu"
+preferred-dark-theme = "ayu"
+git-repository-url = "https://github.com/diasgarcia/thoth"
+edit-url-template = "https://github.com/diasgarcia/thoth/edit/main/docs/{path}"
+site-url = "/thoth/"
+no-section-label = true
+additional-css = ["theme/custom.css"]
+
+[output.html.fold]
+enable = true
+level = 0

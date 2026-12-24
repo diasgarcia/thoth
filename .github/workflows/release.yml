@@ -139,3 +139,44 @@ jobs:
             dist/thoth-${{ github.ref_name }}-linux-x86_64.tar.gz
             dist/thoth-${{ github.ref_name }}-macos-aarch64.tar.gz
             dist/SHA256SUMS.txt
+
+  publish-npm:
+    name: Publish npm packages
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Stage npm packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          node npm/scripts/stage-packages.mjs --version "${{ github.ref_name }}" --dist dist --out dist/npm
+
+      - name: Publish packages to npm (Trusted Publishing / OIDC)
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm --version
+
+          for pkg in thoth-win32-x64 thoth-linux-x64 thoth-darwin-arm64 thoth; do
+            echo "Publishing dist/npm/${pkg}..."
+            npm publish "dist/npm/${pkg}" --access public --provenance
+          done
