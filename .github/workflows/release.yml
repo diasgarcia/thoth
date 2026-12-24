@@ -175,8 +175,14 @@ jobs:
         run: |
           set -euo pipefail
           npm --version
+          VERSION="${GITHUB_REF_NAME#v}"
 
           for pkg in thoth-win32-x64 thoth-linux-x64 thoth-darwin-arm64 thoth; do
-            echo "Publishing dist/npm/${pkg}..."
+            PKG_NAME="@diasgarcia/${pkg}"
+            if npm view "${PKG_NAME}@${VERSION}" version >/dev/null 2>&1; then
+              echo "Skipping ${PKG_NAME}@${VERSION} (already published)."
+              continue
+            fi
+            echo "Publishing ${PKG_NAME}@${VERSION} from dist/npm/${pkg}..."
             npm publish "dist/npm/${pkg}" --access public --provenance
           done

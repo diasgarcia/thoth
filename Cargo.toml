@@ -1,6 +1,6 @@
 [package]
 name = "thoth"
-version = "0.9.1"
+version = "0.9.2"
 edition = "2024"
 description = "Local-first CLI to record calls, transcribe with Whisper, and synthesize Obsidian-ready Markdown summaries via Ollama"
 license = "MIT"
