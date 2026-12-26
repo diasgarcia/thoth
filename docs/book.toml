@@ -14,7 +14,7 @@ default-theme = "ayu"
 preferred-dark-theme = "ayu"
 git-repository-url = "https://github.com/diasgarcia/thoth"
 edit-url-template = "https://github.com/diasgarcia/thoth/edit/main/docs/{path}"
-site-url = "/thoth/"
+site-url = "/"
 no-section-label = true
 additional-css = ["theme/custom.css"]
 

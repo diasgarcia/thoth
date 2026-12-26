@@ -14,23 +14,28 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
+  deployments: write
 
 concurrency:
-  group: pages
+  group: cloudflare-pages-docs
   cancel-in-progress: false
 
 env:
   MDBOOK_VERSION: "0.5.4"
 
 jobs:
-  build:
-    name: Build mdBook
+  build-and-deploy:
+    name: Build & Deploy mdBook (Cloudflare Pages)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
 
       - name: Install mdBook
         shell: bash
@@ -40,28 +45,24 @@ jobs:
             | tar -xz -C /usr/local/bin mdbook
           mdbook --version
 
-      - name: Build documentation
-        run: mdbook build docs
+      - name: Build documentation & SEO assets
+        run: |
+          mdbook build docs
+          node docs/scripts/postbuild-seo.mjs
 
-      - name: Setup GitHub Pages
+      - name: Ensure Cloudflare Pages project
         if: github.event_name != 'pull_request'
-        uses: actions/configure-pages@v5
-
-      - name: Upload Pages artifact
-        if: github.event_name != 'pull_request'
-        uses: actions/upload-pages-artifact@v3
+        continue-on-error: true
+        uses: cloudflare/wrangler-action@v3
         with:
-          path: docs/book
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages project create thoth --production-branch=main
 
-  deploy:
-    name: Deploy to GitHub Pages
-    if: github.event_name != 'pull_request'
-    needs: build
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
+      - name: Deploy to Cloudflare Pages
+        if: github.event_name != 'pull_request'
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy docs/book --project-name=thoth --branch=main

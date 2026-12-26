@@ -144,7 +144,7 @@ function main() {
           type: "git",
           url: "git+https://github.com/diasgarcia/thoth.git",
         },
-        homepage: "https://diasgarcia.github.io/thoth/",
+        homepage: "https://thoth.diasgarcia.com/",
         os: target.os,
         cpu: target.cpu,
         files: ["bin/", "LICENSE"],
