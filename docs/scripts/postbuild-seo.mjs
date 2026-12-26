@@ -1,9 +1,11 @@
-import { readdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, readdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 const SITE_URL = 'https://thoth.diasgarcia.com';
+const themeDir = path.resolve(process.cwd(), 'docs', 'theme');
 const bookDir = path.resolve(process.cwd(), 'docs', 'book');
 const today = new Date().toISOString().slice(0, 10);
+const EXTRA_ICONS = ['favicon.ico', 'favicon-48x48.png', 'favicon-96x96.png', 'apple-touch-icon.png'];
 
 async function collectHtmlFiles(dir, baseDir = dir) {
   const entries = await readdir(dir, { withFileTypes: true });
@@ -99,6 +101,7 @@ async function main() {
     writeFile(path.join(bookDir, 'sitemap.xml'), sitemapXml, 'utf8'),
     writeFile(path.join(bookDir, 'robots.txt'), robotsTxt, 'utf8'),
     writeFile(path.join(bookDir, '_headers'), headers, 'utf8'),
+    ...EXTRA_ICONS.map((icon) => copyFile(path.join(themeDir, icon), path.join(bookDir, icon))),
   ]);
 
   console.log(`thoth SEO gerado: ${indexable.length} páginas, sitemap.xml, robots.txt e _headers.`);
