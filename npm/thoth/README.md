@@ -31,4 +31,4 @@ Prebuilt native Rust binaries are delivered automatically via OS-specific option
 
 - **Documentation:** https://diasgarcia.github.io/thoth/
 - **GitHub Repository:** https://github.com/diasgarcia/thoth
-- **License:** MIT
+- **License:** GNU AGPL-3.0
