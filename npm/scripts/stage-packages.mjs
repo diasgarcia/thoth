@@ -138,7 +138,7 @@ function main() {
         name: target.pkgName,
         version,
         description: target.description,
-        license: "MIT",
+        license: "AGPL-3.0-or-later",
         author: "Rafael Dias Garcia",
         repository: {
           type: "git",

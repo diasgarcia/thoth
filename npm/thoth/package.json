@@ -2,7 +2,7 @@
   "name": "@diasgarcia/thoth",
   "version": "0.9.2",
   "description": "Local-first call recorder, Whisper GPU transcriber, and Obsidian knowledge synthesizer.",
-  "license": "MIT",
+  "license": "AGPL-3.0-or-later",
   "author": "Rafael Dias Garcia",
   "repository": {
     "type": "git",

@@ -11,7 +11,7 @@
 
   <p>
     <a href="https://diasgarcia.github.io/thoth/"><img src="https://img.shields.io/badge/docs-mdBook-f5a623?style=flat-square&labelColor=242428" alt="docs" /></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-8957e5?style=flat-square&labelColor=242428" alt="license MIT" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-8957e5?style=flat-square&labelColor=242428" alt="license AGPL-3.0" /></a>
     <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-2024-ce422b?style=flat-square&labelColor=242428" alt="rust 2024" /></a>
     <a href="#quick-start"><img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-0078d4?style=flat-square&labelColor=242428" alt="platform Windows | Linux | macOS" /></a>
     <a href="#vault-layout"><img src="https://img.shields.io/badge/obsidian-local--first-3fb950?style=flat-square&labelColor=242428" alt="obsidian local-first" /></a>
@@ -152,4 +152,4 @@ cargo build --release --locked
 
 ## License
 
-MIT — see [LICENSE](./LICENSE).
+GNU AGPL-3.0 — see [LICENSE](./LICENSE).
