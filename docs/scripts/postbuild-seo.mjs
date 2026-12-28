@@ -27,13 +27,19 @@ function pageUrlFromRel(relPath) {
   if (relPath === 'index.html') {
     return `${SITE_URL}/`;
   }
+  if (relPath.endsWith('/index.html')) {
+    return `${SITE_URL}/${relPath.slice(0, -'index.html'.length)}`;
+  }
+  if (relPath.endsWith('.html')) {
+    return `${SITE_URL}/${relPath.slice(0, -'.html'.length)}`;
+  }
   return `${SITE_URL}/${relPath}`;
 }
 
 async function injectCanonicalAndOgUrl(relPath) {
   const filePath = path.join(bookDir, relPath);
   const html = await readFile(filePath, 'utf8');
-  const isNoIndex = relPath === '404.html' || relPath === 'print.html';
+  const isNoIndex = relPath === '404.html' || relPath === 'print.html' || relPath === 'toc.html';
   const url = pageUrlFromRel(relPath);
 
   let updated = html;
@@ -56,7 +62,9 @@ async function injectCanonicalAndOgUrl(relPath) {
 
 async function main() {
   const htmlFiles = await collectHtmlFiles(bookDir);
-  const indexable = htmlFiles.filter((f) => f !== '404.html' && f !== 'print.html');
+  const indexable = htmlFiles.filter(
+    (f) => f !== '404.html' && f !== 'print.html' && f !== 'toc.html'
+  );
 
   for (const relPath of htmlFiles) {
     await injectCanonicalAndOgUrl(relPath);
