@@ -10,6 +10,15 @@ pub const OLLAMA_MAX_SINGLE_PASS_CHARS: usize = 12_000;
 pub const OLLAMA_CHUNK_CHARS: usize = 10_000;
 pub const OPENAI_MAX_SINGLE_PASS_CHARS: usize = 80_000;
 pub const OPENAI_CHUNK_CHARS: usize = 60_000;
+pub const FINAL_JSON_MAX_ATTEMPTS: usize = 2;
+
+const JSON_RETRY_COMPACT_HINT: &str = "\n\nIMPORTANT: Your previous response was truncated or invalid JSON. Respond with a single, concise, complete JSON object only. Keep every bullet point brief and limit topics/points so the entire JSON object closes cleanly.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonCompletion {
+    pub content: String,
+    pub truncated: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct SummaryRequest<'a> {
@@ -419,6 +428,44 @@ pub fn build_prompt(req: &SummaryRequest<'_>) -> String {
     prompt
 }
 
+pub fn summarize_json_with_retry<F>(
+    base_prompt: &str,
+    max_attempts: usize,
+    mut fetch: F,
+) -> Result<SummaryOutput>
+where
+    F: FnMut(usize, &str) -> Result<JsonCompletion>,
+{
+    let attempts = max_attempts.max(1);
+    let mut last_err = None;
+
+    for attempt in 1..=attempts {
+        let prompt = if attempt == 1 {
+            base_prompt.to_string()
+        } else {
+            format!("{base_prompt}{JSON_RETRY_COMPACT_HINT}")
+        };
+        let completion = fetch(attempt, &prompt)?;
+
+        if completion.truncated {
+            let received_chars = completion.content.trim().chars().count();
+            last_err = Some(anyhow::anyhow!(
+                "LLM truncated its JSON output at the token limit (received {received_chars} chars)"
+            ));
+            continue;
+        }
+
+        match parse_summary_json(&completion.content) {
+            Ok(summary) => return Ok(summary),
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("LLM failed to produce a valid JSON summary")))
+}
+
 pub fn parse_summary_json(raw: &str) -> Result<SummaryOutput> {
     let cleaned = extract_json_object(raw).with_context(|| {
         let preview: String = raw.trim().chars().take(160).collect();
@@ -428,14 +475,25 @@ pub fn parse_summary_json(raw: &str) -> Result<SummaryOutput> {
             format!("LLM response did not contain a valid JSON object (got: {preview:?})")
         }
     })?;
-    let mut parsed: SummaryOutput =
-        serde_json::from_str(cleaned).context("failed to deserialize LLM summary JSON")?;
+    let mut parsed: SummaryOutput = serde_json::from_str(cleaned).with_context(|| {
+        let tail = tail_preview(cleaned, 120);
+        format!("failed to deserialize LLM summary JSON (tail: {tail:?})")
+    })?;
 
     if parsed.title.trim().is_empty() {
         bail!("LLM returned an empty title");
     }
     parsed.title = parsed.title.trim().to_string();
     Ok(parsed)
+}
+
+fn tail_preview(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    let tail: String = text.chars().skip(total - max_chars).collect();
+    format!("...{tail}")
 }
 
 fn extract_json_object(raw: &str) -> Option<&str> {
@@ -582,5 +640,59 @@ mod tests {
         assert_eq!(chunk_calls, 2);
         assert!(captured_final_prompt.contains("=== Part 1/2 ==="));
         assert_eq!(summary.title, "Chunked Sync");
+    }
+
+    #[test]
+    fn retries_once_when_first_llm_json_is_truncated_and_succeeds_on_compact_retry() {
+        let mut prompts = Vec::new();
+        let valid_json = r#"{"title": "Compact Summary", "overview": "Done.", "topics": [], "decisions": [], "action_items": [], "waiting_on": [], "tags": ["sync"], "new_tags": [], "related": []}"#;
+
+        let summary = summarize_json_with_retry("base prompt", 2, |attempt, prompt| {
+            prompts.push(prompt.to_string());
+            if attempt == 1 {
+                Ok(JsonCompletion {
+                    content: r#"{"title": "Cut Off", "topics": [{"heading": "A", "points": ["x"]}"#
+                        .to_string(),
+                    truncated: true,
+                })
+            } else {
+                Ok(JsonCompletion {
+                    content: valid_json.to_string(),
+                    truncated: false,
+                })
+            }
+        })
+        .expect("retry should succeed");
+
+        assert_eq!(summary.title, "Compact Summary");
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts[0], "base prompt");
+        assert!(prompts[1].contains("truncated or invalid JSON"));
+    }
+
+    #[test]
+    fn fails_immediately_on_transport_error_without_retrying() {
+        let mut calls = 0usize;
+
+        let err = summarize_json_with_retry("base prompt", 2, |_attempt, _prompt| {
+            calls += 1;
+            bail!("HTTP 401 unauthorized")
+        })
+        .expect_err("transport error must not retry");
+
+        assert_eq!(calls, 1);
+        assert!(err.to_string().contains("401"));
+    }
+
+    #[test]
+    fn includes_tail_preview_when_summary_json_is_truncated() {
+        let truncated = r#"{"title": "Sync", "topics": [{"heading": "Infra", "points": ["done"]}], "decisions": ["keep"#;
+
+        let err = parse_summary_json(truncated).expect_err("truncated JSON should fail");
+        let full = format!("{err:#}");
+
+        assert!(full.contains("failed to deserialize LLM summary JSON"));
+        assert!(full.contains("tail:"));
+        assert!(full.contains("Infra"));
     }
 }
