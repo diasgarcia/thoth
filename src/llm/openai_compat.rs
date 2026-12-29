@@ -5,8 +5,8 @@ use indicatif::{ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
 
 use crate::llm::{
-    OPENAI_CHUNK_CHARS, OPENAI_MAX_SINGLE_PASS_CHARS, Summarizer, SummaryOutput, SummaryRequest,
-    parse_summary_json, summarize_with_chunking,
+    FINAL_JSON_MAX_ATTEMPTS, JsonCompletion, OPENAI_CHUNK_CHARS, OPENAI_MAX_SINGLE_PASS_CHARS,
+    Summarizer, SummaryOutput, SummaryRequest, summarize_json_with_retry, summarize_with_chunking,
 };
 
 pub struct OpenAiCompatClient {
@@ -80,7 +80,7 @@ impl OpenAiCompatClient {
 }
 
 impl OpenAiCompatClient {
-    fn complete(&self, prompt: &str, json_mode: bool, stage_label: &str) -> Result<String> {
+    fn complete(&self, prompt: &str, json_mode: bool, stage_label: &str) -> Result<JsonCompletion> {
         let url = format!("{}/chat/completions", self.base_url);
         let body = ChatRequest {
             model: &self.model,
@@ -130,34 +130,64 @@ impl OpenAiCompatClient {
             .into_iter()
             .next()
             .context("LLM API returned no choices")?;
-        let finish_reason = choice.finish_reason;
-        let content = choice
-            .message
-            .content
-            .context("LLM API returned no message content")?;
+        let completion = extract_completion(
+            choice.message.content,
+            choice.finish_reason.as_deref(),
+            &self.model,
+            json_mode,
+        )?;
 
-        if content.trim().is_empty() {
-            if finish_reason.as_deref() == Some("length") {
-                bail!(
-                    "LLM API hit its output token limit before emitting a response (model '{}')",
-                    self.model
-                );
-            }
-            bail!(
-                "LLM API returned empty message content (model '{}', finish_reason: {:?})",
+        if completion.truncated {
+            println!(
+                "  ! {stage_label} with {} hit output token limit in {:.1}s",
                 self.model,
-                finish_reason
+                started.elapsed().as_secs_f64()
+            );
+        } else {
+            println!(
+                "  ✓ {stage_label} with {} in {:.1}s",
+                self.model,
+                started.elapsed().as_secs_f64()
             );
         }
 
-        println!(
-            "  ✓ {stage_label} with {} in {:.1}s",
-            self.model,
-            started.elapsed().as_secs_f64()
-        );
-
-        Ok(content)
+        Ok(completion)
     }
+}
+
+fn extract_completion(
+    content: Option<String>,
+    finish_reason: Option<&str>,
+    model: &str,
+    json_mode: bool,
+) -> Result<JsonCompletion> {
+    let truncated = finish_reason == Some("length");
+    let text = content.unwrap_or_default();
+
+    if text.trim().is_empty() {
+        if truncated && json_mode {
+            return Ok(JsonCompletion {
+                content: text,
+                truncated: true,
+            });
+        }
+        if truncated {
+            bail!(
+                "LLM API hit its output token limit before emitting a response (model '{}')",
+                model
+            );
+        }
+        bail!(
+            "LLM API returned empty message content (model '{}', finish_reason: {:?})",
+            model,
+            finish_reason
+        );
+    }
+
+    Ok(JsonCompletion {
+        content: text,
+        truncated,
+    })
 }
 
 impl Summarizer for OpenAiCompatClient {
@@ -167,15 +197,26 @@ impl Summarizer for OpenAiCompatClient {
             OPENAI_MAX_SINGLE_PASS_CHARS,
             OPENAI_CHUNK_CHARS,
             |idx, total, chunk_prompt| {
-                self.complete(
+                let completion = self.complete(
                     chunk_prompt,
                     false,
                     &format!("Summarizing part {idx}/{total}"),
-                )
+                )?;
+                Ok(completion.content)
             },
             |final_prompt| {
-                let content = self.complete(final_prompt, true, "Summarized")?;
-                parse_summary_json(&content)
+                summarize_json_with_retry(
+                    final_prompt,
+                    FINAL_JSON_MAX_ATTEMPTS,
+                    |attempt, prompt| {
+                        let label = if attempt == 1 {
+                            "Summarized"
+                        } else {
+                            "Summarized (retry)"
+                        };
+                        self.complete(prompt, true, label)
+                    },
+                )
             },
         )
     }
@@ -202,5 +243,16 @@ mod tests {
             OpenAiCompatClient::resolve_api_key(None, Some("THOTH_NONEXISTENT_TEST_ENV_KEY"));
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn flags_partial_json_completion_with_length_finish_reason_as_truncated() {
+        let partial = Some(r#"{"title": "Long Call", "topics": [{"heading": "A""#.to_string());
+
+        let completion = extract_completion(partial, Some("length"), "deepseek-flash", true)
+            .expect("should return truncated completion for retry");
+
+        assert!(completion.truncated);
+        assert!(completion.content.contains("Long Call"));
     }
 }

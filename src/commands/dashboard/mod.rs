@@ -15,7 +15,7 @@ use crate::commands::update::{
 };
 use crate::config::{Config, LlmProvider, run_config_editor};
 use crate::platform;
-use crate::ui::{PanelLine, PinnedScreen, SelectOutcome};
+use crate::ui::{PanelLine, PinnedScreen, SelectOutcome, wrap_text};
 use crate::vault::markdown::format_duration;
 
 pub use queue::{delete_queued_sessions, session_audio_bytes, session_duration_secs};
@@ -149,13 +149,13 @@ pub fn run_dashboard(initial_cfg: Config, own_console: bool) -> Result<Dashboard
 
         if let Err(err) = step_result {
             screen.set_subtitle("Error");
-            screen.render_panel(&[
-                PanelLine::red("Action failed"),
-                PanelLine::empty(),
-                PanelLine::normal(format!("{err:#}")),
-                PanelLine::empty(),
-                PanelLine::dim("Press Enter to return to the main menu."),
-            ]);
+            let mut lines = vec![PanelLine::red("Action failed"), PanelLine::empty()];
+            for wrapped in wrap_text(&format!("{err:#}"), 54) {
+                lines.push(PanelLine::normal(wrapped));
+            }
+            lines.push(PanelLine::empty());
+            lines.push(PanelLine::dim("Press Enter to return to the main menu."));
+            screen.render_panel(&lines);
             screen.wait_enter_to_continue("Press Enter to continue...");
         }
     }

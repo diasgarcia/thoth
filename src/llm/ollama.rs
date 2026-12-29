@@ -10,8 +10,8 @@ use indicatif::{ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
 
 use crate::llm::{
-    OLLAMA_CHUNK_CHARS, OLLAMA_MAX_SINGLE_PASS_CHARS, Summarizer, SummaryOutput, SummaryRequest,
-    parse_summary_json, summarize_with_chunking,
+    FINAL_JSON_MAX_ATTEMPTS, JsonCompletion, OLLAMA_CHUNK_CHARS, OLLAMA_MAX_SINGLE_PASS_CHARS,
+    Summarizer, SummaryOutput, SummaryRequest, summarize_json_with_retry, summarize_with_chunking,
 };
 use crate::platform;
 
@@ -63,6 +63,8 @@ struct StreamChunk {
     response: String,
     #[serde(default)]
     done: bool,
+    #[serde(default)]
+    done_reason: Option<String>,
     #[serde(default)]
     eval_count: Option<u64>,
     #[serde(default)]
@@ -288,7 +290,7 @@ impl OllamaClient {
         json_mode: bool,
         num_predict: u32,
         stage_label: &str,
-    ) -> Result<String> {
+    ) -> Result<JsonCompletion> {
         let num_ctx = choose_num_ctx(prompt.len());
         let url = format!("{}/api/generate", self.base_url);
         let body = GenerateBody {
@@ -334,6 +336,7 @@ impl OllamaClient {
         let mut first_token_at: Option<Instant> = None;
         let mut final_eval_count: Option<u64> = None;
         let mut final_eval_duration_ns: Option<u64> = None;
+        let mut done_reason: Option<String> = None;
 
         for line in reader.lines() {
             let line = match line {
@@ -377,6 +380,7 @@ impl OllamaClient {
             if chunk.done {
                 final_eval_count = chunk.eval_count;
                 final_eval_duration_ns = chunk.eval_duration;
+                done_reason = chunk.done_reason;
                 break;
             }
         }
@@ -391,13 +395,18 @@ impl OllamaClient {
             }
             _ => String::new(),
         };
+        let truncated = done_reason.as_deref() == Some("length");
         println!(
-            "  ✓ {stage_label} with {} ({tokens} tokens{tps_str}) in {:.1}s",
+            "  {} {stage_label} with {} ({tokens} tokens{tps_str}) in {:.1}s",
+            if truncated { "!" } else { "✓" },
             self.model,
             started.elapsed().as_secs_f64()
         );
 
-        Ok(full_response)
+        Ok(JsonCompletion {
+            content: full_response,
+            truncated,
+        })
     }
 }
 
@@ -409,21 +418,27 @@ impl Summarizer for OllamaClient {
             OLLAMA_MAX_SINGLE_PASS_CHARS,
             OLLAMA_CHUNK_CHARS,
             |idx, total, chunk_prompt| {
-                self.generate_streaming(
+                let completion = self.generate_streaming(
                     chunk_prompt,
                     false,
                     OLLAMA_CHUNK_NUM_PREDICT,
                     &format!("Summarizing part {idx}/{total}"),
-                )
+                )?;
+                Ok(completion.content)
             },
             |final_prompt| {
-                let raw = self.generate_streaming(
+                summarize_json_with_retry(
                     final_prompt,
-                    true,
-                    OLLAMA_FINAL_NUM_PREDICT,
-                    "Summarized",
-                )?;
-                parse_summary_json(&raw)
+                    FINAL_JSON_MAX_ATTEMPTS,
+                    |attempt, prompt| {
+                        let label = if attempt == 1 {
+                            "Summarized"
+                        } else {
+                            "Summarized (retry)"
+                        };
+                        self.generate_streaming(prompt, true, OLLAMA_FINAL_NUM_PREDICT, label)
+                    },
+                )
             },
         )
     }
