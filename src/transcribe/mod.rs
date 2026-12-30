@@ -1,3 +1,4 @@
+pub mod tinyasr;
 pub mod whisper;
 
 use std::path::Path;

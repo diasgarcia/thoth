@@ -14,13 +14,14 @@ use crate::ui::{PanelLine, PinnedScreen, StepItem, StepState};
 
 use super::hardware::{
     GpuInfo, gpu_acceleration_label, gpu_summary_line, recommended_ollama_model,
-    recommended_whisper_model, whisper_model_download_url,
+    recommended_transcription_engine, recommended_whisper_model, tinyasr_model_download_url,
+    tinyasr_pack_for_language, tinyasr_vad_download_url, whisper_model_download_url,
 };
 use super::prompts::{prompt_confirm, prompt_select, prompt_text};
-use super::providers::{configure_whisper_models, prompt_llm_choice};
+use super::providers::{prompt_llm_choice, prompt_transcription_choice};
 use super::{
-    CURRENT_CONFIG_VERSION, Config, DEFAULT_OLLAMA_URL, DEFAULT_WHISPER_VAD_MODEL, LlmProvider,
-    SILERO_VAD_HF_URL,
+    CURRENT_CONFIG_VERSION, Config, DEFAULT_OLLAMA_URL, DEFAULT_TINYASR_VAD_MODEL,
+    DEFAULT_WHISPER_VAD_MODEL, LlmProvider, SILERO_VAD_HF_URL, TranscriptionEngine,
 };
 
 fn custom_setup_panel(gpu: Option<&GpuInfo>, steps: &[StepItem], note: &str) -> Vec<PanelLine> {
@@ -51,7 +52,9 @@ pub(super) fn run_express_setup(
     let default_tools = Config::default_tools_root();
     let default_tools_str = default_tools.to_string_lossy().to_string();
     let flavor = gpu_acceleration_label(gpu);
+    let rec_engine = recommended_transcription_engine(gpu);
     let whisper_filename = recommended_whisper_model(gpu);
+    let tinyasr_filename = tinyasr_pack_for_language(&base.whisper_language);
     let ollama_model = recommended_ollama_model(gpu).to_string();
 
     let dir_panel = vec![
@@ -59,7 +62,7 @@ pub(super) fn run_express_setup(
         PanelLine::dim(gpu_summary_line(gpu)),
         PanelLine::empty(),
         PanelLine::normal("Choose where tools, models, and your Obsidian vault live."),
-        PanelLine::dim("All models (Whisper, Silero VAD, Ollama) install"),
+        PanelLine::dim("All models (ASR, Silero VAD, Ollama) install"),
         PanelLine::dim("automatically with zero extra questions."),
         PanelLine::empty(),
         PanelLine::dim("Press Enter to keep defaults, or Esc to go back."),
@@ -131,6 +134,8 @@ pub(super) fn run_express_setup(
     let models_dir = tools_root.join("models");
     let whisper_model = models_dir.join(whisper_filename);
     let vad_path = models_dir.join(DEFAULT_WHISPER_VAD_MODEL);
+    let tinyasr_model = models_dir.join(tinyasr_filename);
+    let tinyasr_vad_path = models_dir.join(DEFAULT_TINYASR_VAD_MODEL);
 
     let path_plan_text = if cfg!(windows) {
         if add_to_path {
@@ -143,17 +148,29 @@ pub(super) fn run_express_setup(
     } else {
         "Binary only (no PATH)"
     };
+    let asr_plan_line = match rec_engine {
+        TranscriptionEngine::Tinyasr => {
+            format!("ASR     : TinyASR CPU ({tinyasr_filename}, ~33 MB)")
+        }
+        TranscriptionEngine::Whisper => format!("Whisper : {flavor} + {whisper_filename}"),
+    };
+    let download_note = match rec_engine {
+        TranscriptionEngine::Tinyasr => {
+            "Downloads ~3.5–5 GB total (TinyASR ~33 MB + Ollama, 100% offline)."
+        }
+        TranscriptionEngine::Whisper => "Downloads ~9–10 GB total on first run (100% offline).",
+    };
     let plan_panel = vec![
         PanelLine::bold("Express installation plan"),
         PanelLine::empty(),
         PanelLine::normal(format!("Install : {}", tools_root.display())),
         PanelLine::normal(format!("Vault   : {}", vault_dir.display())),
         PanelLine::normal(format!("PATH    : {path_plan_text}")),
-        PanelLine::normal(format!("Whisper : {flavor} + {whisper_filename}")),
-        PanelLine::normal("VAD     : Silero v6.2.0"),
+        PanelLine::normal(asr_plan_line),
+        PanelLine::normal("VAD     : Silero VAD"),
         PanelLine::normal(format!("LLM     : Ollama + {ollama_model}")),
         PanelLine::empty(),
-        PanelLine::dim("Downloads ~9–10 GB total on first run (100% offline)."),
+        PanelLine::dim(download_note),
     ];
     if prompt_confirm(
         &mut screen,
@@ -182,11 +199,21 @@ pub(super) fn run_express_setup(
     } else {
         format!("Install {thoth_bin_name} binary")
     };
+    let (asr_bin_step, asr_model_step) = match rec_engine {
+        TranscriptionEngine::Tinyasr => (
+            "TinyASR built-in engine (no external binary needed)".to_string(),
+            format!("Download TinyASR ({tinyasr_filename}) & VAD"),
+        ),
+        TranscriptionEngine::Whisper => (
+            format!("Install whisper.cpp ({flavor})"),
+            format!("Download {whisper_filename} & VAD"),
+        ),
+    };
     let mut steps = vec![
         StepItem::pending(path_step_label),
-        StepItem::pending(format!("Install whisper.cpp ({flavor})")),
+        StepItem::pending(asr_bin_step),
         StepItem::pending("Install FFmpeg (audio archiving)"),
-        StepItem::pending(format!("Download {whisper_filename} & VAD")),
+        StepItem::pending(asr_model_step),
         StepItem::pending("Install portable Ollama"),
         StepItem::pending(format!("Pull Ollama model ({ollama_model})")),
     ];
@@ -204,7 +231,12 @@ pub(super) fn run_express_setup(
 
     steps[1].state = StepState::Active;
     render(&steps);
-    let whisper_bin = ensure_whisper_binary(&effective_base.whisper_bin, gpu.is_some(), true)?;
+    let whisper_bin = match rec_engine {
+        TranscriptionEngine::Whisper => {
+            ensure_whisper_binary(&effective_base.whisper_bin, gpu.is_some(), true)?
+        }
+        TranscriptionEngine::Tinyasr => effective_base.whisper_bin.clone(),
+    };
     steps[1].state = StepState::Done;
 
     steps[2].state = StepState::Active;
@@ -214,13 +246,35 @@ pub(super) fn run_express_setup(
 
     steps[3].state = StepState::Active;
     render(&steps);
-    if !whisper_model.exists()
-        && let Some(url) = whisper_model_download_url(whisper_filename)
-    {
-        download_file_with_progress(&url, &whisper_model, whisper_filename)?;
-    }
-    if !vad_path.exists() {
-        download_file_with_progress(SILERO_VAD_HF_URL, &vad_path, DEFAULT_WHISPER_VAD_MODEL)?;
+    match rec_engine {
+        TranscriptionEngine::Whisper => {
+            if !whisper_model.exists()
+                && let Some(url) = whisper_model_download_url(whisper_filename)
+            {
+                download_file_with_progress(&url, &whisper_model, whisper_filename)?;
+            }
+            if !vad_path.exists() {
+                download_file_with_progress(
+                    SILERO_VAD_HF_URL,
+                    &vad_path,
+                    DEFAULT_WHISPER_VAD_MODEL,
+                )?;
+            }
+        }
+        TranscriptionEngine::Tinyasr => {
+            if !tinyasr_model.exists() {
+                let url = tinyasr_model_download_url(tinyasr_filename);
+                download_file_with_progress(&url, &tinyasr_model, tinyasr_filename)?;
+            }
+            if !tinyasr_vad_path.exists() {
+                let vad_url = tinyasr_vad_download_url();
+                download_file_with_progress(
+                    &vad_url,
+                    &tinyasr_vad_path,
+                    DEFAULT_TINYASR_VAD_MODEL,
+                )?;
+            }
+        }
     }
     steps[3].state = StepState::Done;
 
@@ -243,9 +297,12 @@ pub(super) fn run_express_setup(
     Ok(Some(Config {
         config_version: CURRENT_CONFIG_VERSION,
         vault_dir,
+        transcription_engine: rec_engine,
         whisper_bin,
         whisper_model,
         whisper_vad_model: Some(vad_path),
+        tinyasr_model,
+        tinyasr_vad_model: tinyasr_vad_path,
         whisper_language: base.whisper_language.clone(),
         ffmpeg_bin,
         ollama_bin,
@@ -311,18 +368,13 @@ pub(super) fn run_custom_setup(
         effective_base.ffmpeg_bin = rebased.ffmpeg_bin;
         effective_base.whisper_model = rebased.whisper_model;
         effective_base.whisper_vad_model = rebased.whisper_vad_model;
+        effective_base.tinyasr_model = rebased.tinyasr_model;
+        effective_base.tinyasr_vad_model = rebased.tinyasr_vad_model;
         effective_base.ollama_bin = rebased.ollama_bin;
     }
 
     render_custom(&mut screen, &steps, "Checking PATH & installation...");
     ensure_installed_in_user_path(&chosen_tools_root, false)?;
-
-    render_custom(
-        &mut screen,
-        &steps,
-        &format!("Checking {}...", platform::exe_name("whisper-cli")),
-    );
-    let whisper_bin = ensure_whisper_binary(&effective_base.whisper_bin, gpu.is_some(), false)?;
 
     render_custom(
         &mut screen,
@@ -368,9 +420,13 @@ pub(super) fn run_custom_setup(
     steps[2].state = StepState::Done;
 
     steps[3].state = StepState::Active;
-    let whisper_panel = custom_setup_panel(gpu, &steps, "Choose Whisper model & languages.");
-    let Some((whisper_model, whisper_vad_model)) =
-        configure_whisper_models(&effective_base, &mut screen, &whisper_panel)?
+    let asr_panel = custom_setup_panel(
+        gpu,
+        &steps,
+        "Choose TinyASR (CPU) or Whisper.cpp (GPU/CPU) & languages.",
+    );
+    let Some(asr) =
+        prompt_transcription_choice(&effective_base, gpu, false, &mut screen, &asr_panel)?
     else {
         return Ok(None);
     };
@@ -402,9 +458,12 @@ pub(super) fn run_custom_setup(
     Ok(Some(Config {
         config_version: CURRENT_CONFIG_VERSION,
         vault_dir,
-        whisper_bin,
-        whisper_model,
-        whisper_vad_model,
+        transcription_engine: asr.engine,
+        whisper_bin: asr.whisper_bin,
+        whisper_model: asr.whisper_model,
+        whisper_vad_model: asr.whisper_vad_model,
+        tinyasr_model: asr.tinyasr_model,
+        tinyasr_vad_model: asr.tinyasr_vad_model,
         whisper_language: whisper_language.trim().to_string(),
         ffmpeg_bin,
         ollama_bin: llm.ollama_bin,

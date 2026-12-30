@@ -200,8 +200,8 @@ fn build_queue_picker(
             PanelLine::normal(format!("Total duration : {}", format_duration(total_secs))),
             PanelLine::normal(format!("Total audio    : {}", format_bytes(total_bytes))),
             PanelLine::normal(format!(
-                "Whisper        : {}",
-                file_name_or_full(&cfg.whisper_model)
+                "ASR            : {}",
+                cfg.transcription_display_label()
             )),
             PanelLine::normal(format!("LLM            : {}", cfg.llm_model)),
             PanelLine::empty(),
@@ -237,7 +237,7 @@ fn build_queue_picker(
             PanelLine::empty(),
             PanelLine::dim(format!(
                 "Uses {} + {}",
-                file_name_or_full(&cfg.whisper_model),
+                cfg.transcription_display_label(),
                 cfg.llm_model
             )),
         ];
@@ -366,8 +366,13 @@ pub(super) fn process_sessions_interactive(
             &steps,
         );
 
-        let result =
-            process_single_session(cfg, &session, &transcriber, summarizer.as_ref(), &mut index)?;
+        let result = process_single_session(
+            cfg,
+            &session,
+            transcriber.as_ref(),
+            summarizer.as_ref(),
+            &mut index,
+        )?;
         index.save(&cfg.vault_dir)?;
 
         let keep = match disposition {

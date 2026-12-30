@@ -3,15 +3,28 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 
 use crate::llm::ollama::OllamaClient;
-use crate::setup::{download_file_with_progress, ensure_ollama_binary};
+use crate::setup::{download_file_with_progress, ensure_ollama_binary, ensure_whisper_binary};
 use crate::ui::{PanelLine, PinnedScreen};
 
-use super::hardware::{GpuInfo, recommended_ollama_model, whisper_model_download_url};
+use super::hardware::{
+    GpuInfo, gpu_acceleration_label, recommended_ollama_model, recommended_transcription_engine,
+    tinyasr_model_download_url, tinyasr_vad_download_url, whisper_model_download_url,
+};
 use super::prompts::{prompt_confirm, prompt_secret, prompt_select, prompt_text};
 use super::{
     Config, DEFAULT_DEEPSEEK_MODEL, DEFAULT_DEEPSEEK_URL, DEFAULT_OLLAMA_MODEL, DEFAULT_OLLAMA_URL,
-    DEFAULT_WHISPER_MODEL, DEFAULT_WHISPER_VAD_MODEL, LlmProvider, SILERO_VAD_HF_URL,
+    DEFAULT_TINYASR_MODEL, DEFAULT_TINYASR_VAD_MODEL, DEFAULT_WHISPER_MODEL,
+    DEFAULT_WHISPER_VAD_MODEL, LlmProvider, SILERO_VAD_HF_URL, TranscriptionEngine,
 };
+
+pub(super) struct TranscriptionChoice {
+    pub(super) engine: TranscriptionEngine,
+    pub(super) whisper_bin: PathBuf,
+    pub(super) whisper_model: PathBuf,
+    pub(super) whisper_vad_model: Option<PathBuf>,
+    pub(super) tinyasr_model: PathBuf,
+    pub(super) tinyasr_vad_model: PathBuf,
+}
 
 pub(super) struct LlmChoice {
     pub(super) provider: LlmProvider,
@@ -86,6 +99,223 @@ pub(super) fn prompt_llm_choice(
             )
         }
     }
+}
+
+pub(super) fn prompt_transcription_choice(
+    base: &Config,
+    gpu: Option<&GpuInfo>,
+    is_existing_config: bool,
+    screen: &mut Option<&mut PinnedScreen>,
+    panel: &[PanelLine],
+) -> Result<Option<TranscriptionChoice>> {
+    let recommended = recommended_transcription_engine(gpu);
+    let flavor = gpu_acceleration_label(gpu);
+
+    let (tinyasr_label, whisper_label) = match recommended {
+        TranscriptionEngine::Tinyasr => (
+            "TinyASR (CPU, ~33 MB, 130x+ realtime — recommended for this hardware)".to_string(),
+            format!("Whisper.cpp ({flavor}, 547 MB–2.88 GB — highest jargon accuracy)"),
+        ),
+        TranscriptionEngine::Whisper => (
+            "TinyASR (CPU, ~33 MB, 130x+ realtime — ultra-light, zero GPU needed)".to_string(),
+            format!("Whisper.cpp ({flavor}, 547 MB–2.88 GB — recommended for this hardware)"),
+        ),
+    };
+
+    let (options, engines) = match recommended {
+        TranscriptionEngine::Tinyasr => (
+            vec![tinyasr_label, whisper_label],
+            [TranscriptionEngine::Tinyasr, TranscriptionEngine::Whisper],
+        ),
+        TranscriptionEngine::Whisper => (
+            vec![whisper_label, tinyasr_label],
+            [TranscriptionEngine::Whisper, TranscriptionEngine::Tinyasr],
+        ),
+    };
+
+    let default_engine = if is_existing_config {
+        base.transcription_engine
+    } else {
+        recommended
+    };
+    let default_idx = engines
+        .iter()
+        .position(|e| *e == default_engine)
+        .unwrap_or(0);
+
+    let Some(pick) = prompt_select(
+        screen,
+        panel,
+        "Transcription engine (any option can be used regardless of GPU)",
+        &options,
+        default_idx,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    let engine = engines[pick];
+    match engine {
+        TranscriptionEngine::Whisper => {
+            if let Some(s) = screen.as_deref_mut() {
+                s.render_panel(panel);
+            }
+            let whisper_bin = ensure_whisper_binary(&base.whisper_bin, gpu.is_some(), false)?;
+            let Some((whisper_model, whisper_vad_model)) =
+                configure_whisper_models(base, screen, panel)?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(TranscriptionChoice {
+                engine: TranscriptionEngine::Whisper,
+                whisper_bin,
+                whisper_model,
+                whisper_vad_model,
+                tinyasr_model: base.tinyasr_model.clone(),
+                tinyasr_vad_model: base.tinyasr_vad_model.clone(),
+            }))
+        }
+        TranscriptionEngine::Tinyasr => {
+            let Some((tinyasr_model, tinyasr_vad_model)) =
+                configure_tinyasr_models(base, screen, panel)?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(TranscriptionChoice {
+                engine: TranscriptionEngine::Tinyasr,
+                whisper_bin: base.whisper_bin.clone(),
+                whisper_model: base.whisper_model.clone(),
+                whisper_vad_model: base.whisper_vad_model.clone(),
+                tinyasr_model,
+                tinyasr_vad_model,
+            }))
+        }
+    }
+}
+
+fn configure_tinyasr_models(
+    base: &Config,
+    screen: &mut Option<&mut PinnedScreen>,
+    panel: &[PanelLine],
+) -> Result<Option<(PathBuf, PathBuf)>> {
+    let models_dir = base
+        .tinyasr_model
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| Config::default_tools_root().join("models"));
+
+    let presets = [
+        (
+            "en-es-it-pt.tzf.gz",
+            "en-es-it-pt.tzf.gz (30.7 MB — English, Spanish, Italian, Portuguese)",
+        ),
+        ("fr-de.tzf.gz", "fr-de.tzf.gz (30.8 MB — French, German)"),
+        (
+            "en-ru-uk.tzf.gz",
+            "en-ru-uk.tzf.gz (31.9 MB — English, Russian, Ukrainian)",
+        ),
+        (
+            "nl-sv-no-da-is-af.tzf.gz",
+            "nl-sv-no-da-is-af.tzf.gz (36.5 MB — Dutch, Nordic, Afrikaans)",
+        ),
+        (
+            "pl-cs-sk.tzf.gz",
+            "pl-cs-sk.tzf.gz (30.3 MB — Polish, Czech, Slovak)",
+        ),
+        ("ja.tzf.gz", "ja.tzf.gz (37.0 MB — Japanese)"),
+        ("zh.tzf.gz", "zh.tzf.gz (35.5 MB — Chinese)"),
+    ];
+
+    let mut labels: Vec<String> = presets
+        .iter()
+        .map(|(file, desc)| {
+            if models_dir.join(file).exists() {
+                format!("{desc} [installed]")
+            } else {
+                (*desc).to_string()
+            }
+        })
+        .collect();
+    labels.push("Custom local TinyASR (.tzf / .tzf.gz) model path...".to_string());
+
+    let current_name = base
+        .tinyasr_model
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(DEFAULT_TINYASR_MODEL);
+    let default_idx = presets
+        .iter()
+        .position(|(file, _)| *file == current_name)
+        .unwrap_or(0);
+
+    let Some(choice) = prompt_select(
+        screen,
+        panel,
+        "Choose TinyASR language pack",
+        &labels,
+        default_idx,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    let tinyasr_model = if choice < presets.len() {
+        let filename = presets[choice].0;
+        let path = models_dir.join(filename);
+        if !path.exists() {
+            let prompt = format!("TinyASR model '{filename}' not found locally. Download now?");
+            let Some(should_download) = prompt_confirm(screen, panel, &prompt, true)? else {
+                return Ok(None);
+            };
+            if should_download {
+                if let Some(s) = screen.as_deref_mut() {
+                    s.render_panel(panel);
+                }
+                let url = tinyasr_model_download_url(filename);
+                download_file_with_progress(&url, &path, filename)?;
+            }
+        }
+        path
+    } else {
+        let default_path = base.tinyasr_model.to_string_lossy().to_string();
+        let Some(custom) = prompt_text(
+            screen,
+            panel,
+            "TinyASR model path (.tzf or .tzf.gz)",
+            Some(&default_path),
+            false,
+        )?
+        else {
+            return Ok(None);
+        };
+        PathBuf::from(custom.trim())
+    };
+
+    let vad_path = if base.tinyasr_vad_model.as_os_str().is_empty() {
+        models_dir.join(DEFAULT_TINYASR_VAD_MODEL)
+    } else {
+        base.tinyasr_vad_model.clone()
+    };
+    if !vad_path.exists() {
+        let Some(should_download) = prompt_confirm(
+            screen,
+            panel,
+            "TinyASR Silero VAD (~1.9 MB) not found locally. Download now?",
+            true,
+        )?
+        else {
+            return Ok(None);
+        };
+        if should_download {
+            if let Some(s) = screen.as_deref_mut() {
+                s.render_panel(panel);
+            }
+            let vad_url = tinyasr_vad_download_url();
+            download_file_with_progress(&vad_url, &vad_path, DEFAULT_TINYASR_VAD_MODEL)?;
+        }
+    }
+
+    Ok(Some((tinyasr_model, vad_path)))
 }
 
 pub(super) fn configure_whisper_models(

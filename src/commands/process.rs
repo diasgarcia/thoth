@@ -10,7 +10,6 @@ use indicatif::{ProgressBar, ProgressStyle};
 use crate::audio::{MIC_WAV_NAME, MIN_NONEMPTY_WAV_BYTES, SYSTEM_WAV_NAME, compress_wav_to_ogg};
 use crate::config::Config;
 use crate::llm::{Summarizer, SummaryRequest};
-use crate::transcribe::whisper::WhisperCliTranscriber;
 use crate::transcribe::{
     Segment, Transcriber, merge_segments, render_plain_transcript, render_raw_markdown,
 };
@@ -47,13 +46,8 @@ pub struct ProcessedSession {
     pub timings: ProcessingTimings,
 }
 
-pub fn build_transcriber(cfg: &Config) -> WhisperCliTranscriber {
-    WhisperCliTranscriber::new(
-        cfg.whisper_bin.clone(),
-        cfg.whisper_model.clone(),
-        cfg.whisper_vad_model.clone(),
-        cfg.whisper_language.clone(),
-    )
+pub fn build_transcriber(cfg: &Config) -> Box<dyn Transcriber> {
+    cfg.build_transcriber()
 }
 
 pub fn run_process(
@@ -92,8 +86,13 @@ pub fn run_process(
             total,
             session.meta.id
         );
-        let result =
-            process_single_session(cfg, &session, &transcriber, summarizer.as_ref(), &mut index)?;
+        let result = process_single_session(
+            cfg,
+            &session,
+            transcriber.as_ref(),
+            summarizer.as_ref(),
+            &mut index,
+        )?;
         index.save(&cfg.vault_dir)?;
 
         println!("  Raw:     {}", result.raw_path.display());

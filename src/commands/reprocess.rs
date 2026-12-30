@@ -487,7 +487,7 @@ pub fn run_reprocess_cli(cfg: &Config, full: bool, all: bool, last: Option<usize
             cfg,
             session,
             mode,
-            transcriber.as_ref().map(|t| t as &dyn Transcriber),
+            transcriber.as_deref(),
             summarizer.as_ref(),
             &mut index,
         )?;
@@ -647,7 +647,7 @@ pub fn run_reprocess_interactive(cfg: &Config, screen: &mut PinnedScreen) -> Res
                 cfg,
                 session,
                 mode,
-                transcriber.as_ref().map(|t| t as &dyn Transcriber),
+                transcriber.as_deref(),
                 summarizer.as_ref(),
                 &mut index,
             )?;

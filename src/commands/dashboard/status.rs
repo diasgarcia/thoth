@@ -6,9 +6,9 @@ use crate::ui::{PanelLine, PinnedScreen};
 use crate::vault::count_markdown_notes;
 use crate::vault::markdown::format_duration;
 
+use super::provider_label;
 use super::queue::{handle_process_queue, session_duration_secs};
 use super::recording::{active_elapsed_secs, run_live_recording_screen, session_display_name};
-use super::{file_name_or_full, provider_label};
 
 pub(super) fn handle_status_screen(cfg: &Config, screen: &mut PinnedScreen) -> Result<()> {
     screen.set_subtitle("Status");
@@ -59,8 +59,8 @@ pub(super) fn handle_status_screen(cfg: &Config, screen: &mut PinnedScreen) -> R
             cfg.vault_dir.display()
         )));
         lines.push(PanelLine::normal(format!(
-            "Whisper : {}",
-            file_name_or_full(&cfg.whisper_model)
+            "ASR     : {}",
+            cfg.transcription_display_label()
         )));
         lines.push(PanelLine::normal(format!(
             "LLM     : {} ({})",
