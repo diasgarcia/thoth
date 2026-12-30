@@ -8,12 +8,12 @@ use crate::ui::{PanelLine, PinnedScreen, SelectOption};
 
 use super::hardware::{
     GpuInfo, gpu_acceleration_label, gpu_summary_line, recommended_ollama_model,
-    recommended_whisper_model,
+    recommended_transcription_engine, recommended_whisper_model, tinyasr_pack_for_language,
 };
 use super::prompts::prompt_text;
-use super::providers::{configure_whisper_models, prompt_llm_choice};
+use super::providers::{prompt_llm_choice, prompt_transcription_choice};
 use super::wizard::{run_custom_setup, run_express_setup};
-use super::{Config, LlmProvider};
+use super::{Config, LlmProvider, TranscriptionEngine};
 
 pub fn run_setup_wizard(
     existing: Option<&Config>,
@@ -33,12 +33,27 @@ pub fn run_config_editor(
     if existing.is_none() {
         let tools_root = Config::default_tools_root();
         let flavor = gpu_acceleration_label(gpu.as_ref());
+        let rec_engine = recommended_transcription_engine(gpu.as_ref());
         let rec_whisper = recommended_whisper_model(gpu.as_ref());
+        let rec_tinyasr = tinyasr_pack_for_language(&base.whisper_language);
         let rec_ollama = recommended_ollama_model(gpu.as_ref());
         let path_summary = if cfg!(windows) {
             "Windows User PATH + Apps"
         } else {
             "Shell PATH (~/.zshrc / ~/.bashrc)"
+        };
+
+        let asr_line = match rec_engine {
+            TranscriptionEngine::Tinyasr => {
+                format!("  • ASR     : TinyASR CPU ({rec_tinyasr}, ~33 MB)")
+            }
+            TranscriptionEngine::Whisper => {
+                format!("  • Whisper : {flavor} + {rec_whisper}")
+            }
+        };
+        let express_note = match rec_engine {
+            TranscriptionEngine::Tinyasr => "Fully automatic (~3.5–5 GB download, 100% offline).",
+            TranscriptionEngine::Whisper => "Fully automatic (~7–10 GB download, 100% offline).",
         };
 
         let express_preview = vec![
@@ -52,11 +67,11 @@ pub fn run_config_editor(
             )),
             PanelLine::normal(format!("  • PATH    : {path_summary}")),
             PanelLine::normal(format!("  • Vault   : {}", base.vault_dir.display())),
-            PanelLine::normal(format!("  • Whisper : {flavor} + {rec_whisper}")),
-            PanelLine::normal("  • VAD     : Silero v6.2.0 + FFmpeg"),
+            PanelLine::normal(asr_line),
+            PanelLine::normal("  • VAD     : Silero VAD + FFmpeg"),
             PanelLine::normal(format!("  • LLM     : Portable Ollama + {rec_ollama}")),
             PanelLine::empty(),
-            PanelLine::dim("Fully automatic (~7–10 GB download, 100% offline)."),
+            PanelLine::dim(express_note),
         ];
 
         let custom_preview = vec![
@@ -67,7 +82,7 @@ pub fn run_config_editor(
             PanelLine::normal("  • Choose custom Obsidian vault / Git repo path"),
             PanelLine::normal("  • Pick LLM backend: local Ollama, DeepSeek API,"),
             PanelLine::normal("    OpenAI, Groq, OpenRouter, or custom endpoint"),
-            PanelLine::normal("  • Choose Whisper model (large-v3 / q5 / turbo)"),
+            PanelLine::normal("  • Choose ASR engine: TinyASR (CPU ~33 MB) or Whisper.cpp"),
             PanelLine::normal("  • Configure spoken & Markdown summary languages"),
             PanelLine::empty(),
             PanelLine::dim("Recommended if you use cloud APIs or custom paths."),
@@ -135,11 +150,12 @@ fn run_modular_config_menu(
             LlmProvider::Ollama => "Ollama (local)",
             LlmProvider::OpenaiCompatible => "OpenAI-compatible API",
         };
-        let whisper_name = cfg
-            .whisper_model
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| cfg.whisper_model.display().to_string());
+        let asr_label = cfg.transcription_display_label();
+        let vad_label = match cfg.transcription_engine {
+            TranscriptionEngine::Tinyasr => "Silero VAD (built-in)",
+            TranscriptionEngine::Whisper if cfg.whisper_vad_model.is_some() => "Silero VAD",
+            TranscriptionEngine::Whisper => "Disabled",
+        };
 
         let prepend_banner = |mut lines: Vec<PanelLine>| {
             if let Some(ref msg) = status_banner {
@@ -159,21 +175,14 @@ fn run_modular_config_menu(
             PanelLine::dim("Changes save immediately — press Esc when done."),
         ]);
 
-        let whisper_preview = prepend_banner(vec![
-            PanelLine::gold("Whisper & transcription"),
+        let asr_preview = prepend_banner(vec![
+            PanelLine::gold("Transcription (TinyASR / Whisper)"),
             PanelLine::empty(),
-            PanelLine::normal(format!("Model    : {whisper_name}")),
+            PanelLine::normal(format!("Engine   : {asr_label}")),
             PanelLine::normal(format!("Language : {}", cfg.whisper_language)),
-            PanelLine::normal(format!(
-                "VAD      : {}",
-                if cfg.whisper_vad_model.is_some() {
-                    "Silero VAD"
-                } else {
-                    "Disabled"
-                }
-            )),
+            PanelLine::normal(format!("VAD      : {vad_label}")),
             PanelLine::empty(),
-            PanelLine::dim("Changes save immediately — press Esc when done."),
+            PanelLine::dim("Switch between TinyASR (CPU) and Whisper.cpp anytime."),
         ]);
 
         let general_preview = prepend_banner(vec![
@@ -190,7 +199,7 @@ fn run_modular_config_menu(
             PanelLine::cyan("Run full setup wizard"),
             PanelLine::empty(),
             PanelLine::dim("Re-run the complete step-by-step setup (install folder,"),
-            PanelLine::dim("PATH, FFmpeg, Whisper, and LLM backend)."),
+            PanelLine::dim("PATH, FFmpeg, ASR engine, and LLM backend)."),
         ]);
 
         let options = [
@@ -199,8 +208,8 @@ fn run_modular_config_menu(
                 llm_preview,
             ),
             SelectOption::new(
-                format!("Whisper & spoken language ({})", cfg.whisper_language),
-                whisper_preview,
+                format!("Transcription & language ({asr_label})"),
+                asr_preview,
             ),
             SelectOption::new(
                 "General (vault, speaker name, summary language)",
@@ -248,14 +257,14 @@ fn run_modular_config_menu(
             }
             1 => {
                 let panel = vec![
-                    PanelLine::gold("Whisper & transcription"),
+                    PanelLine::gold("Transcription (TinyASR / Whisper)"),
                     PanelLine::dim(gpu_summary_line(gpu)),
                     PanelLine::empty(),
-                    PanelLine::normal(format!("Model    : {whisper_name}")),
+                    PanelLine::normal(format!("Current  : {asr_label}")),
                     PanelLine::normal(format!("Language : {}", cfg.whisper_language)),
                 ];
-                if let Some((whisper_model, whisper_vad_model)) =
-                    configure_whisper_models(&cfg, &mut screen, &panel)?
+                if let Some(asr) =
+                    prompt_transcription_choice(&cfg, gpu, true, &mut screen, &panel)?
                     && let Some(whisper_language) = prompt_text(
                         &mut screen,
                         &panel,
@@ -264,12 +273,19 @@ fn run_modular_config_menu(
                         false,
                     )?
                 {
-                    cfg.whisper_model = whisper_model;
-                    cfg.whisper_vad_model = whisper_vad_model;
+                    cfg.transcription_engine = asr.engine;
+                    cfg.whisper_bin = asr.whisper_bin;
+                    cfg.whisper_model = asr.whisper_model;
+                    cfg.whisper_vad_model = asr.whisper_vad_model;
+                    cfg.tinyasr_model = asr.tinyasr_model;
+                    cfg.tinyasr_vad_model = asr.tinyasr_vad_model;
                     cfg.whisper_language = whisper_language.trim().to_string();
                     persist(&cfg)?;
                     changed = true;
-                    status_banner = Some("✓ Saved: Whisper settings updated".to_string());
+                    status_banner = Some(format!(
+                        "✓ Saved: Transcription set to {}",
+                        cfg.transcription_display_label()
+                    ));
                 }
             }
             2 => {

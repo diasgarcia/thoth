@@ -107,7 +107,7 @@ thoth import call.m4a # Import an existing audio file (.m4a, .mp3, .ogg, .wav, .
 ## What It Does
 
 - **Dual-track native capture:** records microphone + system loopback simultaneously (WASAPI on Windows, PipeWire/PulseAudio on Linux, AVAudioEngine + CoreAudio Process Taps on macOS 14.2+), resampled to 16 kHz mono (`rubato`), separating your voice from the call cleanly with zero overhead.
-- **GPU transcription + VAD:** runs `whisper-cli` (CUDA / Metal / CPU) with Silero VAD for clean speaker timelines.
+- **Dual transcription engines (Whisper.cpp + TinyASR) + Silero VAD:** automatically recommends **TinyASR** (built-in pure-Rust CPU engine, ~33 MB download, 130×+ realtime, zero external binary) on CPU-only/low-VRAM machines and **Whisper.cpp** (CUDA / Metal) on 3 GB+ GPUs — and lets you switch or download either anytime via `thoth config`.
 - **Obsidian-native notes & long-call chunking:** generates YAML frontmatter, `Key Points`, `Decisions`, `Action Items`, reusable tags (`.thoth-index.toml`), and validated `[[wikilinks]]`, with automatic Map-Reduce chunking for long calls.
 - **Local or cloud LLMs:** auto-manages local `ollama serve` (offline) or connects to DeepSeek, OpenAI, Groq, OpenRouter, or any OpenAI-compatible API — switchable anytime via the modular `thoth config` menu.
 - **External audio import:** transcribe and summarize existing audio/video files (`.m4a`, `.mp3`, `.ogg`, `.wav`, `.mp4`, etc.) via `thoth import <path>` (or `--solo` for voice notes).

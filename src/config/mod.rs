@@ -15,12 +15,16 @@ use crate::llm::ollama::OllamaClient;
 use crate::llm::openai_compat::OpenAiCompatClient;
 use crate::platform;
 use crate::setup::find_on_path;
+use crate::transcribe::Transcriber;
+use crate::transcribe::tinyasr::TinyAsrTranscriber;
+use crate::transcribe::whisper::WhisperCliTranscriber;
 use crate::ui::{PanelLine, PinnedScreen};
 
 pub use editor::{run_config_editor, run_setup_wizard};
 pub use hardware::{
     GpuInfo, detect_nvidia_gpu, parse_nvidia_smi_line, recommended_ollama_model,
-    recommended_whisper_model, whisper_model_download_url,
+    recommended_transcription_engine, recommended_whisper_model, tinyasr_model_download_url,
+    tinyasr_pack_for_language, tinyasr_vad_download_url, whisper_model_download_url,
 };
 
 pub(super) const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
@@ -29,6 +33,8 @@ pub(super) const DEFAULT_DEEPSEEK_URL: &str = "https://api.deepseek.com";
 pub(super) const DEFAULT_DEEPSEEK_MODEL: &str = "deepseek-flash";
 pub(super) const DEFAULT_WHISPER_MODEL: &str = "ggml-large-v3.bin";
 pub(super) const DEFAULT_WHISPER_VAD_MODEL: &str = "ggml-silero-v6.2.0.bin";
+pub(super) const DEFAULT_TINYASR_MODEL: &str = "en-es-it-pt.tzf.gz";
+pub(super) const DEFAULT_TINYASR_VAD_MODEL: &str = "silero_vad.onnx.gz";
 pub(super) const SILERO_VAD_HF_URL: &str =
     "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin";
 const DEFAULT_LANGUAGE: &str = "pt";
@@ -44,15 +50,29 @@ pub enum LlmProvider {
     OpenaiCompatible,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum TranscriptionEngine {
+    #[default]
+    Whisper,
+    Tinyasr,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Config {
     #[serde(default = "Config::current_config_version")]
     pub config_version: u32,
     pub vault_dir: PathBuf,
+    #[serde(default)]
+    pub transcription_engine: TranscriptionEngine,
     pub whisper_bin: PathBuf,
     pub whisper_model: PathBuf,
     #[serde(default = "Config::default_whisper_vad_model")]
     pub whisper_vad_model: Option<PathBuf>,
+    #[serde(default = "Config::default_tinyasr_model")]
+    pub tinyasr_model: PathBuf,
+    #[serde(default = "Config::default_tinyasr_vad_model")]
+    pub tinyasr_vad_model: PathBuf,
     pub whisper_language: String,
     pub ffmpeg_bin: PathBuf,
     #[serde(default = "Config::default_ollama_bin")]
@@ -115,6 +135,18 @@ impl Config {
         )
     }
 
+    pub fn default_tinyasr_model() -> PathBuf {
+        Self::default_tools_root()
+            .join("models")
+            .join(DEFAULT_TINYASR_MODEL)
+    }
+
+    pub fn default_tinyasr_vad_model() -> PathBuf {
+        Self::default_tools_root()
+            .join("models")
+            .join(DEFAULT_TINYASR_VAD_MODEL)
+    }
+
     pub fn default_ollama_bin() -> PathBuf {
         let exe = platform::exe_name("ollama");
         find_on_path(&exe).unwrap_or_else(|| Self::default_tools_root().join("ollama").join(exe))
@@ -131,9 +163,12 @@ impl Config {
         Self {
             config_version: CURRENT_CONFIG_VERSION,
             vault_dir: Self::default_vault_dir(),
+            transcription_engine: TranscriptionEngine::Whisper,
             whisper_bin: tools.join("whisper").join(whisper_exe),
             whisper_model: tools.join("models").join(DEFAULT_WHISPER_MODEL),
             whisper_vad_model: Some(tools.join("models").join(DEFAULT_WHISPER_VAD_MODEL)),
+            tinyasr_model: tools.join("models").join(DEFAULT_TINYASR_MODEL),
+            tinyasr_vad_model: tools.join("models").join(DEFAULT_TINYASR_VAD_MODEL),
             whisper_language: DEFAULT_LANGUAGE.to_string(),
             ffmpeg_bin: tools.join("bin").join(ffmpeg_exe),
             ollama_bin: find_on_path(&ollama_exe)
@@ -185,6 +220,37 @@ impl Config {
             PanelLine::dim(path.display().to_string()),
         ]);
         Ok(cfg)
+    }
+
+    pub fn transcription_display_label(&self) -> String {
+        let model_path = match self.transcription_engine {
+            TranscriptionEngine::Whisper => &self.whisper_model,
+            TranscriptionEngine::Tinyasr => &self.tinyasr_model,
+        };
+        let file = model_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| model_path.display().to_string());
+        match self.transcription_engine {
+            TranscriptionEngine::Whisper => format!("Whisper ({file})"),
+            TranscriptionEngine::Tinyasr => format!("TinyASR ({file})"),
+        }
+    }
+
+    pub fn build_transcriber(&self) -> Box<dyn Transcriber> {
+        match self.transcription_engine {
+            TranscriptionEngine::Whisper => Box::new(WhisperCliTranscriber::new(
+                self.whisper_bin.clone(),
+                self.whisper_model.clone(),
+                self.whisper_vad_model.clone(),
+                self.whisper_language.clone(),
+            )),
+            TranscriptionEngine::Tinyasr => Box::new(TinyAsrTranscriber::new(
+                self.tinyasr_model.clone(),
+                self.tinyasr_vad_model.clone(),
+                self.whisper_language.clone(),
+            )),
+        }
     }
 
     pub fn build_summarizer(&self) -> Result<Box<dyn Summarizer>> {
@@ -282,5 +348,6 @@ diarization_threads = 6
 
         assert_eq!(loaded.speaker_name, "Alice");
         assert_eq!(loaded.llm_model, "qwen2.5:7b");
+        assert_eq!(loaded.transcription_engine, TranscriptionEngine::Whisper);
     }
 }

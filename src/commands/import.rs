@@ -242,7 +242,7 @@ pub fn run_import_cli(
             name: name.as_deref(),
             mode,
         },
-        &transcriber,
+        transcriber.as_ref(),
         summarizer.as_ref(),
         &mut index,
     )?;

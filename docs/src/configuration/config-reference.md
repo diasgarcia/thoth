@@ -57,10 +57,13 @@ speaker_name = "Alice"
 | --- | --- | --- |
 | `config_version` | integer | Schema version (currently `1`). |
 | `vault_dir` | path | Root directory of your Obsidian vault. |
-| `whisper_bin` | path | Path to `whisper-cli` (or `whisper-cli.exe`). |
+| `transcription_engine` | `"whisper"` \| `"tinyasr"` | Active local ASR backend (defaults to `"whisper"` for backward compatibility). |
+| `whisper_bin` | path | Path to `whisper-cli` (or `whisper-cli.exe`) when using `"whisper"`. |
 | `whisper_model` | path | Path to the GGML Whisper model file. |
 | `whisper_vad_model` | optional path | Path to the Silero VAD GGML model (`ggml-silero-v6.2.0.bin`). |
-| `whisper_language` | string | Spoken language code passed to Whisper (e.g., `"pt"`, `"en"`, `"es"`, or `"auto"`). |
+| `tinyasr_model` | path | Path to the TinyASR `.tzf` / `.tzf.gz` language pack when using `"tinyasr"`. |
+| `tinyasr_vad_model` | path | Path to the TinyASR Silero VAD ONNX model (`silero_vad.onnx.gz`). |
+| `whisper_language` | string | Spoken language code passed to Whisper or TinyASR (e.g., `"pt"`, `"en"`, `"es"`, or `"auto"`). |
 | `ffmpeg_bin` | path | Path to `ffmpeg` used for `.ogg` archiving and `thoth import` decoding. |
 | `ollama_bin` | path | Path to `ollama` binary used when `llm_provider = "ollama"` with a local URL. |
 | `llm_provider` | `"ollama"` \| `"openai-compatible"` | Summarization backend. |

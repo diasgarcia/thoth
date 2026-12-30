@@ -323,10 +323,7 @@ fn build_main_menu_preview(
             PanelLine::gold("Import external audio file"),
             PanelLine::empty(),
             PanelLine::normal("Formats : .m4a, .mp3, .ogg, .wav, .mp4, ..."),
-            PanelLine::normal(format!(
-                "Whisper : {}",
-                file_name_or_full(&cfg.whisper_model)
-            )),
+            PanelLine::normal(format!("ASR     : {}", cfg.transcription_display_label())),
             PanelLine::normal(format!("LLM     : {}", cfg.llm_model)),
             PanelLine::empty(),
             PanelLine::dim("Import phone voice notes or recorded meetings."),
@@ -373,8 +370,8 @@ fn build_main_menu_preview(
                 snap.pending.len()
             )));
             lines.push(PanelLine::normal(format!(
-                "Whisper : {}",
-                file_name_or_full(&cfg.whisper_model)
+                "ASR     : {}",
+                cfg.transcription_display_label()
             )));
             lines.push(PanelLine::normal(format!(
                 "LLM     : {} ({})",
@@ -392,10 +389,7 @@ fn build_main_menu_preview(
             PanelLine::empty(),
             PanelLine::normal(format!("Vault   : {}", cfg.vault_dir.display())),
             PanelLine::normal(format!("Speaker : {}", cfg.speaker_name)),
-            PanelLine::normal(format!(
-                "Whisper : {}",
-                file_name_or_full(&cfg.whisper_model)
-            )),
+            PanelLine::normal(format!("ASR     : {}", cfg.transcription_display_label())),
             PanelLine::normal(format!("LLM     : {}", cfg.llm_model)),
             PanelLine::normal(format!(
                 "Langs   : {} -> {}",
