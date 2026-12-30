@@ -1,6 +1,6 @@
 {
   "name": "@diasgarcia/thoth",
-  "version": "0.9.3",
+  "version": "0.9.4",
   "description": "Local-first call recorder, Whisper GPU transcriber, and Obsidian knowledge synthesizer.",
   "license": "AGPL-3.0-or-later",
   "author": "Rafael Dias Garcia",
@@ -41,8 +41,8 @@
     "access": "public"
   },
   "optionalDependencies": {
-    "@diasgarcia/thoth-win32-x64": "0.9.3",
-    "@diasgarcia/thoth-linux-x64": "0.9.3",
-    "@diasgarcia/thoth-darwin-arm64": "0.9.3"
+    "@diasgarcia/thoth-win32-x64": "0.9.4",
+    "@diasgarcia/thoth-linux-x64": "0.9.4",
+    "@diasgarcia/thoth-darwin-arm64": "0.9.4"
   }
 }
