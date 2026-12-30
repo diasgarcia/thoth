@@ -150,7 +150,7 @@ pub fn run_dashboard(initial_cfg: Config, own_console: bool) -> Result<Dashboard
         if let Err(err) = step_result {
             screen.set_subtitle("Error");
             let mut lines = vec![PanelLine::red("Action failed"), PanelLine::empty()];
-            for wrapped in wrap_text(&format!("{err:#}"), 54) {
+            for wrapped in format_bounded_error_lines(&format!("{err:#}"), 54, 12) {
                 lines.push(PanelLine::normal(wrapped));
             }
             lines.push(PanelLine::empty());
@@ -445,5 +445,39 @@ pub(super) fn provider_label(provider: LlmProvider) -> &'static str {
     match provider {
         LlmProvider::Ollama => "Ollama local",
         LlmProvider::OpenaiCompatible => "API",
+    }
+}
+
+fn format_bounded_error_lines(message: &str, max_width: usize, max_lines: usize) -> Vec<String> {
+    let wrapped = wrap_text(message, max_width);
+    if wrapped.len() <= max_lines || max_lines < 4 {
+        return wrapped;
+    }
+    let head_count = 2;
+    let tail_count = max_lines - head_count - 1;
+    let mut out = Vec::with_capacity(max_lines);
+    out.extend_from_slice(&wrapped[..head_count]);
+    out.push("...".to_string());
+    out.extend_from_slice(&wrapped[wrapped.len() - tail_count..]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_head_and_tail_when_error_exceeds_panel_height() {
+        let message = (0..30)
+            .map(|i| format!("token{i:02}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let lines = format_bounded_error_lines(&message, 15, 6);
+
+        assert_eq!(lines.len(), 6);
+        assert!(lines[0].starts_with("token00"));
+        assert_eq!(lines[2], "...");
+        assert!(lines[5].ends_with("token29"));
     }
 }
