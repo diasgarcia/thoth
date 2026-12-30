@@ -7,9 +7,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use indicatif::{ProgressBar, ProgressStyle};
 use serde::Deserialize;
+use tempfile::{Builder, TempDir};
 
+use crate::config::Config;
 use crate::platform;
 use crate::transcribe::{Segment, Transcriber};
+
+const STDERR_TAIL_MAX_LINES: usize = 6;
+const WHISPER_OUT_PREFIX: &str = "out";
 
 pub struct WhisperCliTranscriber {
     pub whisper_bin: PathBuf,
@@ -89,6 +94,40 @@ pub fn parse_whisper_progress_line(line: &str) -> Option<u64> {
     Some(pct.min(100))
 }
 
+pub(crate) fn is_whisper_noise_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("whisper_vad: vad_segment_info:")
+        || trimmed.starts_with("whisper_print_progress_callback:")
+}
+
+pub(crate) fn push_stderr_tail_line(tail: &mut Vec<String>, line: &str) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || is_whisper_noise_line(trimmed) {
+        return;
+    }
+    if tail.len() >= STDERR_TAIL_MAX_LINES {
+        tail.remove(0);
+    }
+    tail.push(trimmed.to_string());
+}
+
+fn create_whisper_scratch_dir() -> Result<TempDir> {
+    let preferred = Config::default_tools_root().join("tmp");
+    if fs::create_dir_all(&preferred).is_ok()
+        && let Ok(dir) = Builder::new().prefix("whisper-").tempdir_in(&preferred)
+    {
+        return Ok(dir);
+    }
+    Builder::new()
+        .prefix("thoth-whisper-")
+        .tempdir()
+        .context("failed to create temporary directory for whisper-cli output")
+}
+
+fn resolve_absolute_path(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 impl Transcriber for WhisperCliTranscriber {
     fn transcribe(&self, wav_path: &Path, speaker: &str) -> Result<Vec<Segment>> {
         if !wav_path.exists() {
@@ -115,11 +154,20 @@ impl Transcriber for WhisperCliTranscriber {
             );
         }
 
-        let out_prefix = wav_path.with_extension("whisper_out");
-        let json_path = PathBuf::from(format!("{}.json", out_prefix.display()));
-        if json_path.exists() {
-            let _ = fs::remove_file(&json_path);
-        }
+        // Run whisper-cli inside a dedicated temp directory and pass a short pure-ASCII
+        // relative `-of out` prefix so Windows C++ `std::ofstream` never trips on vault
+        // locks, non-ASCII characters, or MAX_PATH limits.
+        let scratch_dir = create_whisper_scratch_dir()?;
+        let json_path = scratch_dir
+            .path()
+            .join(format!("{WHISPER_OUT_PREFIX}.json"));
+        let abs_model = resolve_absolute_path(&self.model_path);
+        let abs_wav = resolve_absolute_path(wav_path);
+        let abs_vad = self
+            .vad_model
+            .as_deref()
+            .filter(|p| p.exists())
+            .map(resolve_absolute_path);
 
         let started = Instant::now();
         let pb = ProgressBar::new(100);
@@ -133,18 +181,19 @@ impl Transcriber for WhisperCliTranscriber {
         pb.enable_steady_tick(Duration::from_millis(120));
 
         let mut cmd = Command::new(&self.whisper_bin);
-        cmd.arg("-m")
-            .arg(&self.model_path)
+        cmd.current_dir(scratch_dir.path())
+            .arg("-m")
+            .arg(&abs_model)
             .arg("-f")
-            .arg(wav_path)
+            .arg(&abs_wav)
             .arg("-l")
             .arg(&self.language)
             .arg("-oj")
             .arg("-of")
-            .arg(&out_prefix)
+            .arg(WHISPER_OUT_PREFIX)
             .arg("-pp");
 
-        if let Some(vad_path) = self.vad_model.as_deref().filter(|p| p.exists()) {
+        if let Some(vad_path) = abs_vad.as_deref() {
             cmd.arg("--vad")
                 .arg("--vad-model")
                 .arg(vad_path)
@@ -179,10 +228,7 @@ impl Transcriber for WhisperCliTranscriber {
                             if let Some(pct) = parse_whisper_progress_line(line) {
                                 pb.set_position(pct);
                             } else {
-                                if stderr_tail.len() >= 20 {
-                                    stderr_tail.remove(0);
-                                }
-                                stderr_tail.push(line.to_string());
+                                push_stderr_tail_line(&mut stderr_tail, line);
                             }
                         }
                         line_buf.clear();
@@ -196,7 +242,7 @@ impl Transcriber for WhisperCliTranscriber {
                 if let Some(pct) = parse_whisper_progress_line(tail) {
                     pb.set_position(pct);
                 } else {
-                    stderr_tail.push(tail.to_string());
+                    push_stderr_tail_line(&mut stderr_tail, tail);
                 }
             }
         }
@@ -216,7 +262,6 @@ impl Transcriber for WhisperCliTranscriber {
 
         let raw_json = fs::read_to_string(&json_path)
             .with_context(|| format!("whisper-cli did not produce {}", json_path.display()))?;
-        let _ = fs::remove_file(&json_path);
 
         let segments = parse_whisper_json(&raw_json, speaker)?;
         println!(
@@ -263,5 +308,28 @@ mod tests {
         assert_eq!(mid_pct, Some(35));
         assert_eq!(done_pct, Some(100));
         assert_eq!(noise_pct, None);
+    }
+
+    #[test]
+    fn filters_vad_segment_spam_from_stderr_tail_keeping_actual_error() {
+        let mut tail = Vec::new();
+        for idx in 0..30 {
+            push_stderr_tail_line(
+                &mut tail,
+                &format!("whisper_vad: vad_segment_info: orig_start: {idx}.00"),
+            );
+        }
+        push_stderr_tail_line(
+            &mut tail,
+            "whisper_vad: Reduced audio from 18504805 to 7961120 samples (57.0% reduction)",
+        );
+        push_stderr_tail_line(&mut tail, "open: failed to open 'out.json' for writing");
+
+        assert_eq!(tail.len(), 2);
+        assert!(!tail.iter().any(|l| l.contains("vad_segment_info")));
+        assert_eq!(
+            tail.last().map(String::as_str),
+            Some("open: failed to open 'out.json' for writing")
+        );
     }
 }
